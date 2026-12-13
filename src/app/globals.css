@@ -1,0 +1,235 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 210 100% 98%;
+    --foreground: 222 47% 11%;
+
+    --card: 0 0% 100%;
+    --card-foreground: 222 47% 11%;
+
+    --popover: 0 0% 100%;
+    --popover-foreground: 222 47% 11%;
+
+    --primary: 221.2 83.2% 53.3%;
+    --primary-foreground: 210 40% 98%;
+
+    --secondary: 210 40% 96.1%;
+    --secondary-foreground: 222.2 47.4% 11.2%;
+
+    --muted: 210 40% 96.1%;
+    --muted-foreground: 215.4 16.3% 46.9%;
+
+    --accent: 210 40% 96.1%;
+    --accent-foreground: 222.2 47.4% 11.2%;
+
+    --destructive: 0 84.2% 60.2%;
+    --destructive-foreground: 210 40% 98%;
+
+    --border: 214.3 31.8% 91.4%;
+    --input: 214.3 31.8% 91.4%;
+    --ring: 221.2 83.2% 53.3%;
+
+    --radius: 1.5rem;
+  }
+
+  .dark {
+    --background: 224 71% 4%;
+    --foreground: 213 31% 91%;
+    --primary: 210 40% 98%;
+    --primary-foreground: 222.2 47.4% 11.2%;
+  }
+
+  html,
+  body {
+    max-width: 100%;
+    overflow-x: hidden;
+    -webkit-text-size-adjust: 100%;
+    -webkit-overflow-scrolling: touch;
+    font-weight: 600;
+  }
+
+  /* Global high-clarity bold inputs across all pages (mobile, tablet, desktop) */
+  input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="hidden"]),
+  textarea,
+  select {
+    font-weight: 700 !important;
+    letter-spacing: 0.01em;
+    opacity: 1;
+  }
+
+  input::placeholder,
+  textarea::placeholder {
+    font-weight: 500;
+    opacity: 0.78;
+  }
+
+  input:-webkit-autofill,
+  input:-webkit-autofill:hover,
+  input:-webkit-autofill:focus,
+  textarea:-webkit-autofill,
+  select:-webkit-autofill {
+    font-weight: 700 !important;
+    transition: background-color 5000s ease-in-out 0s;
+  }
+
+  img,
+  video {
+    max-width: 100%;
+  }
+}
+
+.scrollbar-hide {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.scrollbar-hide::-webkit-scrollbar {
+  display: none;
+}
+
+@layer components {
+  /* 3D Glassmorphic Surfaces */
+  .card-3d-dark {
+    background: linear-gradient(165deg, rgba(19, 26, 44, 0.97) 0%, rgba(7, 11, 21, 0.99) 100%);
+    box-shadow:
+        0 28px 60px -12px rgba(2, 6, 23, 0.88),
+        0 0 0 1px rgba(96, 165, 250, 0.14),
+        inset 0 1px 0 0 rgba(255, 255, 255, 0.16);
+  }
+
+  .card-3d-inner-dark {
+    background: linear-gradient(180deg, rgba(15, 23, 42, 0.94) 0%, rgba(8, 12, 23, 0.99) 100%);
+    box-shadow:
+        0 20px 40px -10px rgba(0, 0, 0, 0.8),
+        inset 0 1px 0 0 rgba(255, 255, 255, 0.1);
+    border: 1px solid rgba(51, 65, 85, 0.7);
+  }
+
+  /* Recessed 3D Dark Inputs - guaranteed dark bg + crisp bold white text */
+  .input-3d-dark {
+    background-color: #0b1324 !important;
+    color: #ffffff !important;
+    -webkit-text-fill-color: #ffffff !important;
+    caret-color: #38bdf8 !important;
+    font-weight: 700 !important;
+    border: 1.5px solid rgba(100, 116, 139, 0.75) !important;
+    box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.7), 0 1px 0 rgba(255, 255, 255, 0.06);
+    transition: all 0.2s ease;
+  }
+  .input-3d-dark::placeholder {
+    color: rgba(148, 163, 184, 0.85) !important;
+    -webkit-text-fill-color: rgba(148, 163, 184, 0.85) !important;
+    font-weight: 600 !important;
+  }
+  .input-3d-dark:focus,
+  .input-3d-dark:focus-visible {
+    background-color: #0f1b33 !important;
+    border-color: #38bdf8 !important;
+    box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.35), inset 0 2px 6px rgba(0, 0, 0, 0.6) !important;
+  }
+  .input-3d-dark:-webkit-autofill,
+  .input-3d-dark:-webkit-autofill:hover,
+  .input-3d-dark:-webkit-autofill:focus {
+    -webkit-text-fill-color: #ffffff !important;
+    box-shadow: 0 0 0 1000px #0b1324 inset !important;
+  }
+
+  /* Crimson-Coral 3D Banner */
+  .matrix-banner-3d {
+    background: linear-gradient(135deg, #E11D48 0%, #F43F5E 52%, #BE123C 100%);
+    box-shadow:
+        0 10px 26px -5px rgba(190, 18, 60, 0.48),
+        inset 0 1px 0 0 rgba(255, 255, 255, 0.38),
+        inset 0 -3px 0 0 rgba(0, 0, 0, 0.28);
+  }
+
+  /* Pressable 3D Buttons */
+  .btn-3d-primary {
+    background: linear-gradient(180deg, #3B82F6 0%, #1D4ED8 100%);
+    box-shadow:
+        0 5px 0 0 #0F172A,
+        0 12px 22px -4px rgba(37, 99, 235, 0.45),
+        inset 0 1px 0 0 rgba(255, 255, 255, 0.35);
+    transition: all 0.12s ease;
+  }
+  .btn-3d-primary:active { transform: translateY(3px); box-shadow: 0 2px 0 0 #0F172A; }
+
+  .btn-3d-crimson {
+    background: linear-gradient(180deg, #F43F5E 0%, #BE123C 100%);
+    box-shadow: 0 5px 0 0 #4C0519, 0 12px 24px -4px rgba(225, 29, 72, 0.48), inset 0 1px 0 0 rgba(255, 255, 255, 0.35);
+    transition: all 0.12s ease;
+  }
+  .btn-3d-crimson:active { transform: translateY(3px); box-shadow: 0 2px 0 0 #4C0519; }
+
+  .btn-3d-emerald {
+    background: linear-gradient(180deg, #10B981 0%, #059669 100%);
+    box-shadow: 0 5px 0 0 #064E3B, 0 12px 22px -4px rgba(16, 185, 129, 0.42), inset 0 1px 0 0 rgba(255, 255, 255, 0.35);
+    transition: all 0.12s ease;
+  }
+  .btn-3d-emerald:active { transform: translateY(3px); box-shadow: 0 2px 0 0 #064E3B; }
+
+  /* 3D Glowing Orbs */
+  .orb-3d-active {
+    background: radial-gradient(circle at 30% 30%, #60A5FA, #2563EB 65%, #1E3A8A 100%);
+    box-shadow: 0 6px 18px rgba(37, 99, 235, 0.55), inset 0 2px 3px rgba(255, 255, 255, 0.48);
+    animation: pulseOrb 2.2s infinite;
+  }
+  .orb-3d-done {
+    background: radial-gradient(circle at 30% 30%, #34D399, #059669 65%, #064E3B 100%);
+    box-shadow: 0 5px 14px rgba(16, 185, 129, 0.42);
+  }
+  .orb-3d-idle {
+    background: radial-gradient(circle at 30% 30%, #1E293B, #0B101D 80%);
+    box-shadow: 0 4px 10px rgba(0, 0, 0, 0.55);
+  }
+
+  /* Global 3D Boxed Sidebar Menu Items */
+  .sidebar-3d-box {
+    background: linear-gradient(180deg, #ffffff 0%, #f1f5f9 100%);
+    border: 1.5px solid #cbd5e1;
+    box-shadow:
+      0 4px 0 0 #cbd5e1,
+      0 8px 16px -4px rgba(15, 23, 42, 0.14),
+      inset 0 1px 0 0 #ffffff;
+    transition: transform 0.12s ease, box-shadow 0.12s ease, border-color 0.15s ease;
+  }
+  .sidebar-3d-box:hover {
+    border-color: #6366f1;
+    transform: translateY(-1px);
+    box-shadow:
+      0 5px 0 0 #94a3b8,
+      0 12px 20px -4px rgba(79, 70, 229, 0.2),
+      inset 0 1px 0 0 #ffffff;
+  }
+  .sidebar-3d-box:active {
+    transform: translateY(2px);
+    box-shadow:
+      0 2px 0 0 #94a3b8,
+      0 4px 8px -2px rgba(15, 23, 42, 0.15);
+  }
+
+  .sidebar-3d-box-active {
+    background: linear-gradient(180deg, #4f46e5 0%, #3730a3 100%);
+    border: 1.5px solid #6366f1;
+    box-shadow:
+      0 4px 0 0 #1e1b4b,
+      0 10px 22px -4px rgba(79, 70, 229, 0.48),
+      inset 0 1px 0 0 rgba(255, 255, 255, 0.35);
+    transition: transform 0.12s ease, box-shadow 0.12s ease;
+  }
+  .sidebar-3d-box-active:active {
+    transform: translateY(2px);
+    box-shadow:
+      0 2px 0 0 #1e1b4b,
+      0 6px 12px -2px rgba(79, 70, 229, 0.38);
+  }
+}
+
+@keyframes pulseOrb {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.06); }
+}
+
+.italic-slant { font-style: italic; letter-spacing: -0.02em; }

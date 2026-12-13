@@ -1,0 +1,6 @@
+{
+  "version": 3,
+  "sources": [],
+  "sections": [
+    {"offset": {"line": 7, "column": 0}, "map": {"version":3,"sources":["file:///app/applet/src/app/candidate/layout.tsx"],"sourcesContent":["\n'use client';\n\nimport type { ReactNode } from 'react';\n\n/**\n * Candidate Layout\n * \n * This is a nested layout for candidate pages.\n * The main sidebar and header are provided by the root layout.tsx.\n * This file now simply passes through the children to avoid duplication.\n */\nexport default function CandidateLayout({ children }: { children: ReactNode }) {\n  return <>{children}</>;\n}\n"],"names":[],"mappings":";;;;AACA;;AAWe,SAAS,gBAAgB,EAAE,QAAQ,EAA2B;IAC3E,qBAAO;kBAAG;;AACZ","debugId":null}}]
+}

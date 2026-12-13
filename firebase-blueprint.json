@@ -1,0 +1,186 @@
+
+{
+  "entities": {
+    "Job": {
+      "title": "Job Posting",
+      "description": "Full details of a job opportunity including salary and media.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "category": { "type": "string" },
+        "jobType": { "type": "string" },
+        "vacancies": { "type": "number" },
+        "location": { "type": "string" },
+        "qualification": { "type": "string" },
+        "experience": { "type": "string" },
+        "skills": { "type": "string" },
+        "description": { "type": "string" },
+        "responsibilities": { "type": "string" },
+        "salaryFixed": { "type": "number" },
+        "salaryMin": { "type": "number" },
+        "salaryMax": { "type": "number" },
+        "salaryPeriod": { "type": "string" },
+        "earningsType": { "type": "string" },
+        "incentives": { "type": "string" },
+        "commissionPercent": { "type": "number" },
+        "perRegCommission": { "type": "number" },
+        "perSaleCommission": { "type": "number" },
+        "bonus": { "type": "string" },
+        "workingHours": { "type": "string" },
+        "holidays": { "type": "string" },
+        "additionalBenefits": { "type": "string" },
+        "bannerUrl": { "type": "string" },
+        "posterUrl": { "type": "string" },
+        "logoUrl": { "type": "string" },
+        "photoUrls": { "type": "array", "items": { "type": "string" } },
+        "introVideoUrl": { "type": "string" },
+        "promoVideoUrl": { "type": "string" },
+        "trainingFee": { "type": "number" },
+        "upiId": { "type": "string" },
+        "status": { "type": "string", "enum": ["Draft", "Published", "Closed"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "Application": {
+      "title": "Candidate Application",
+      "description": "The multi-step application submitted by a candidate.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "jobId": { "type": "string" },
+        "candidateUid": { "type": "string" },
+        "status": { "type": "string", "enum": ["Submitted", "Approved", "Rejected", "CandidateAccepted"] },
+        "kycStatus": { "type": "string", "enum": ["Pending", "Verified", "Rejected", "CorrectionRequired"] },
+        "personalInfo": {
+          "type": "object",
+          "properties": {
+            "fullName": { "type": "string" },
+            "fatherName": { "type": "string" },
+            "motherName": { "type": "string" },
+            "dob": { "type": "string" },
+            "gender": { "type": "string" },
+            "phone": { "type": "string" },
+            "email": { "type": "string" },
+            "address": { "type": "string" },
+            "city": { "type": "string" },
+            "district": { "type": "string" },
+            "state": { "type": "string" },
+            "pincode": { "type": "string" }
+          }
+        },
+        "education": {
+          "type": "object",
+          "properties": {
+            "highestQual": { "type": "string" },
+            "school": { "type": "string" },
+            "passingYear": { "type": "string" },
+            "certificateUrl": { "type": "string" }
+          }
+        },
+        "experience": {
+          "type": "object",
+          "properties": {
+            "isExperienced": { "type": "boolean" },
+            "prevCompany": { "type": "string" },
+            "prevWork": { "type": "string" },
+            "skills": { "type": "string" },
+            "languages": { "type": "string" }
+          }
+        },
+        "facilities": {
+          "type": "object",
+          "properties": {
+            "hasSmartphone": { "type": "boolean" },
+            "mobileBrand": { "type": "string" },
+            "hasLaptop": { "type": "boolean" },
+            "hasVehicle": { "type": "boolean" },
+            "hasLicense": { "type": "boolean" },
+            "preferredLocation": { "type": "string" },
+            "workingHours": { "type": "string" }
+          }
+        },
+        "kycDocs": {
+          "type": "object",
+          "properties": {
+            "photoUrl": { "type": "string" },
+            "aadharFrontUrl": { "type": "string" },
+            "aadharBackUrl": { "type": "string" },
+            "panUrl": { "type": "string" },
+            "addressProofUrl": { "type": "string" }
+          }
+        },
+        "submittedAt": { "type": "string", "format": "date-time" },
+        "trainingPaid": { "type": "boolean" },
+        "trainingCompleted": { "type": "boolean" }
+      }
+    },
+    "Candidate": {
+      "title": "Verified Candidate Profile",
+      "description": "Profile of an active worker with wallet and IDs.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "candidateId": { "type": "string" },
+        "referralId": { "type": "string" },
+        "status": { "type": "string", "enum": ["ACTIVE", "SUSPENDED", "INACTIVE"] },
+        "walletBalance": { "type": "number" },
+        "totalEarnings": { "type": "number" },
+        "pendingCommission": { "type": "number" },
+        "approvedCommission": { "type": "number" },
+        "withdrawnAmount": { "type": "number" },
+        "trainingProgress": { "type": "number" }
+      }
+    },
+    "TrainingCourse": {
+      "title": "Training Curriculum",
+      "description": "Courses containing multiple video modules.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "modules": { "type": "array", "items": { "$ref": "#/backend/entities/TrainingModule" } },
+        "published": { "type": "boolean" }
+      }
+    },
+    "TrainingModule": {
+      "title": "Training Video Module",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "videoUrl": { "type": "string" },
+        "pdfUrl": { "type": "string" },
+        "duration": { "type": "string" },
+        "sequence": { "type": "number" },
+        "isMandatory": { "type": "boolean" }
+      }
+    },
+    "Transaction": {
+      "title": "Wallet Ledger Entry",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "candidateUid": { "type": "string" },
+        "workId": { "type": "string" },
+        "referralId": { "type": "string" },
+        "type": { "type": "string" },
+        "amount": { "type": "number" },
+        "status": { "type": "string", "enum": ["Pending", "Approved", "Rejected", "Paid"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      }
+    }
+  },
+  "auth": {
+    "providers": ["google.com", "password"]
+  },
+  "firestore": {
+    "/jobs/{jobId}": { "schema": "#/backend/entities/Job", "description": "Global job postings." },
+    "/applications/{appId}": { "schema": "#/backend/entities/Application", "description": "Candidate applications." },
+    "/candidates/{uid}": { "schema": "#/backend/entities/Candidate", "description": "Active worker profiles." },
+    "/training_courses/{courseId}": { "schema": "#/backend/entities/TrainingCourse", "description": "Admin training management." },
+    "/transactions/{txnId}": { "schema": "#/backend/entities/Transaction", "description": "Financial wallet ledger." }
+  }
+}

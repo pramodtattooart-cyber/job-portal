@@ -1,0 +1,102 @@
+
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Master Authentication Signals
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+    function isAdmin() {
+      return isAuthenticated() && (
+        request.auth.token.admin == true || 
+        request.auth.token.email == 'admin@jobconnect.pro'
+      );
+    }
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Public Nodes
+    match /jobs/{jobId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+    
+    match /campaigns/{campId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+    
+    match /subscription_plans/{planId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /training_courses/{courseId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // Candidate Matrix
+    match /applications/{appId} {
+      allow list: if isAdmin() || (isAuthenticated() && resource.data.candidateUid == request.auth.uid);
+      allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.candidateUid == request.auth.uid));
+      allow create: if true;
+      allow update, delete: if isAdmin();
+    }
+    
+    match /candidates/{uid} {
+      allow read: if true;
+      allow list: if isAdmin() || isAuthenticated();
+      allow create: if true;
+      allow update: if isOwner(uid) || isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // Financial Hub
+    match /payouts/{payoutId} {
+      allow list: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.candidateUid == request.auth.uid));
+      allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.candidateUid == request.auth.uid));
+      allow create: if isAuthenticated();
+      allow update, delete: if isAdmin();
+    }
+
+    match /vendors/{vendorId} {
+      allow list: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.candidateUid == request.auth.uid));
+      allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.candidateUid == request.auth.uid));
+      allow create: if isAuthenticated();
+      allow update: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.candidateUid == request.auth.uid));
+      allow delete: if isAdmin();
+    }
+
+    match /transactions/{txnId} {
+      allow list: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.userId == request.auth.uid));
+      allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.userId == request.auth.uid));
+      allow create: if isAuthenticated();
+      allow update, delete: if isAdmin();
+    }
+
+    match /payment_gateways/{name} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+    
+    match /notifications/{id} {
+      allow list: if isAuthenticated() && (resource == null || resource.data.userId == request.auth.uid);
+      allow get, update, delete: if isAuthenticated() && (resource == null || resource.data.userId == request.auth.uid);
+      allow create: if isAdmin();
+    }
+
+    match /activations/{id} {
+      allow list: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.candidateUid == request.auth.uid));
+      allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.candidateUid == request.auth.uid));
+      allow create: if isAuthenticated();
+      allow update, delete: if isAdmin();
+    }
+
+    // System Catch-all (Security Lockdown)
+    match /{document=**} {
+      allow read, write: if isAdmin();
+    }
+  }
+}
