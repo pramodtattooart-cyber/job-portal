@@ -1,226 +1,670 @@
-
 'use client';
 
-import { useState } from 'react';
-import { Card, CardContent, CardHeader, CardTitle, CardDescription, CardFooter } from '@/components/ui/card';
+import { useState, useEffect, useMemo } from 'react';
+import Link from 'next/link';
+import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { 
-  Globe, 
-  ShieldCheck, 
-  Zap, 
-  Activity, 
-  Lock, 
-  RefreshCw, 
-  Terminal,
-  Database,
-  Link as LinkIcon,
-  AlertTriangle,
-  Loader2,
-  Code,
-  Braces,
-  Radio,
-  Send,
-  Cpu,
-  Fingerprint,
-  Layers,
-  KeyRound,
-  LayoutDashboard,
-  Copy,
-  ExternalLink,
-  Settings2,
-  CheckCircle2,
-  Diamond
-} from 'lucide-react';
-import { useAuth, useFirestore, useCollection } from '@/firebase';
-import { collection, doc, setDoc } from 'firebase/firestore';
-import { useToast } from '@/hooks/use-toast';
-import { cn } from '@/lib/utils';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import {
+  Globe,
+  ShieldCheck,
+  Lock,
+  RefreshCw,
+  Code,
+  Send,
+  Copy,
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  Loader2,
+  Save,
+  ArrowRight,
+  KeyRound,
+  Link2,
+} from 'lucide-react';
+import { useUser, useFirestore, useDoc, useCollection } from '@/firebase';
+import { doc, setDoc, collection, query, limit } from 'firebase/firestore';
+import { useToast } from '@/hooks/use-toast';
+import { cn } from '@/lib/utils';
 
-export default function IntegrationControlCenter() {
-  const { user } = useAuth();
+function generateSecureSecret(): string {
+  const bytes = new Uint8Array(20);
+  if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
+    window.crypto.getRandomValues(bytes);
+  }
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `DKG_SYNC_${hex}`;
+}
+
+export default function ExternalWebsiteBridgeHub() {
+  const { user } = useUser();
   const db = useFirestore();
   const { toast } = useToast();
-  
-  const [apiKey, setApiKey] = useState('DKG_PUB_' + Math.random().toString(36).substr(2, 16).toUpperCase());
-  const [secretKey, setSecretKey] = useState('DKG_SEC_' + Math.random().toString(36).substr(2, 24).toUpperCase());
 
-  const generateNewCredentials = () => {
-    setApiKey('DKG_PUB_' + Math.random().toString(36).substr(2, 16).toUpperCase());
-    setSecretKey('DKG_SEC_' + Math.random().toString(36).substr(2, 24).toUpperCase());
-    toast({ title: "New Signal Node Generated", description: "Old credentials will be deprecated in 24 hours." });
+  const bridgeDocRef = useMemo(
+    () => (db && user ? doc(db, 'system_config', 'webhook_bridge') : null),
+    [db, user]
+  );
+  const candidatesQuery = useMemo(
+    () => (db && user ? query(collection(db, 'candidates'), limit(100)) : null),
+    [db, user]
+  );
+
+  const { data: bridgeConfig, loading: configLoading } = useDoc<any>(bridgeDocRef);
+  const { data: candidates } = useCollection<any>(candidatesQuery);
+
+  const [originUrl, setOriginUrl] = useState('');
+  const [enabled, setEnabled] = useState(true);
+  const [webhookSecret, setWebhookSecret] = useState('');
+  const [externalWebsiteUrl, setExternalWebsiteUrl] = useState('');
+  const [showSecret, setShowSecret] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [codeTab, setCodeTab] = useState<'js' | 'php' | 'curl'>('js');
+
+  // Live test sync form state
+  const [testReferralId, setTestReferralId] = useState('');
+  const [testVendorName, setTestVendorName] = useState('');
+  const [testShopName, setTestShopName] = useState('');
+  const [testMobile, setTestMobile] = useState('');
+  const [testCity, setTestCity] = useState('');
+  const [testAddress, setTestAddress] = useState('');
+  const [testWebsite, setTestWebsite] = useState('');
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<{ ok: boolean; message: string; payload?: any } | null>(null);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      setOriginUrl(window.location.origin);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (bridgeConfig) {
+      setEnabled(bridgeConfig.enabled !== false);
+      setWebhookSecret(bridgeConfig.webhookSecret || '');
+      setExternalWebsiteUrl(bridgeConfig.externalWebsiteUrl || '');
+    } else if (!configLoading && !webhookSecret) {
+      setWebhookSecret(generateSecureSecret());
+    }
+  }, [bridgeConfig, configLoading]);
+
+  const syncEndpointUrl = `${originUrl || 'https://your-portal-domain.com'}/api/referrals/vendor-sync`;
+  const verifyEndpointUrl = `${originUrl || 'https://your-portal-domain.com'}/api/referrals/verify?code=REF-XXXXXX`;
+
+  const availableReferralIds = useMemo(() => {
+    return (candidates || [])
+      .map((c) => ({
+        code: String(c.referralId || c.candidateId || '').trim().toUpperCase(),
+        name: c.name || c.email || 'Agent',
+      }))
+      .filter((item) => item.code.length >= 3);
+  }, [candidates]);
+
+  const copyText = (text: string, label: string) => {
+    navigator.clipboard.writeText(text);
+    toast({ title: `${label} Copied!`, description: 'Ready to paste in your external website.' });
   };
 
-  const copyToClipboard = (text: string, label: string) => {
-      navigator.clipboard.writeText(text);
-      toast({ title: `${label} Copied!`, description: "Ready to be injected into Job Portal." });
+  const handleSaveConfig = async () => {
+    if (!db || !user) return;
+    const cleanSecret = webhookSecret.trim();
+    if (cleanSecret.length < 12) {
+      toast({
+        title: 'Secret Too Short',
+        description: 'Webhook Secret must be at least 12 characters.',
+        variant: 'destructive',
+      });
+      return;
+    }
+
+    setSaving(true);
+    try {
+      await setDoc(
+        doc(db, 'system_config', 'webhook_bridge'),
+        {
+          enabled,
+          webhookSecret: cleanSecret,
+          externalWebsiteUrl: externalWebsiteUrl.trim(),
+          updatedAt: new Date().toISOString(),
+          updatedBy: user.email || user.uid,
+        },
+        { merge: true }
+      );
+      toast({
+        title: 'Bridge Saved & Active!',
+        description: 'Your external website can now send vendor referrals live to this portal.',
+      });
+    } catch (err) {
+      console.error('Failed to save webhook bridge config:', err);
+      toast({ title: 'Save Failed', variant: 'destructive' });
+    } finally {
+      setSaving(false);
+    }
   };
+
+  const handleRunLiveTest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!bridgeConfig?.webhookSecret) {
+      toast({
+        title: 'Save Config First',
+        description: 'Please click "Save Bridge Config" before running a live test.',
+        variant: 'destructive',
+      });
+      return;
+    }
+    if (!testReferralId.trim() || (!testVendorName.trim() && !testShopName.trim())) {
+      toast({
+        title: 'Missing Fields',
+        description: 'Enter a valid agent Referral ID and Vendor/Shop Name.',
+        variant: 'destructive',
+      });
+      return;
+    }
+
+    setTesting(true);
+    setTestResult(null);
+    try {
+      const res = await fetch('/api/referrals/vendor-sync', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-webhook-secret': webhookSecret.trim(),
+        },
+        body: JSON.stringify({
+          referralId: testReferralId.trim().toUpperCase(),
+          vendorName: testVendorName.trim(),
+          shopName: testShopName.trim() || testVendorName.trim(),
+          mobile: testMobile.trim(),
+          city: testCity.trim(),
+          address: testAddress.trim(),
+          website: testWebsite.trim() || externalWebsiteUrl.trim() || originUrl,
+          category: 'External Website Vendor',
+          status: 'Verified',
+          commission: 250,
+        }),
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        setTestResult({
+          ok: true,
+          message: `Synced! Vendor "${json.shopName}" is now LIVE under Agent "${json.referredBy}" (${json.referralId}).`,
+          payload: json,
+        });
+        toast({ title: 'Live Webhook Sync Worked!', description: `Linked to ${json.referredBy}` });
+      } else {
+        setTestResult({
+          ok: false,
+          message: json.error || 'Sync failed.',
+          payload: json,
+        });
+      }
+    } catch (err: any) {
+      setTestResult({ ok: false, message: err?.message || 'Network error during test sync.' });
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const jsSnippet = `// Paste this inside your external website's Vendor / Referral ID submit handler:
+async function syncVendorReferralToPortal(vendorData) {
+  const response = await fetch("${syncEndpointUrl}", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-webhook-secret": "PASTE_YOUR_WEBHOOK_SECRET_HERE"
+    },
+    body: JSON.stringify({
+      referralId: vendorData.referralId,     // e.g. "REF-XXXXXX"
+      vendorName: vendorData.ownerName,      // Vendor Owner Name
+      shopName: vendorData.shopName,         // Shop / Business Name
+      mobile: vendorData.mobile,             // Vendor Phone
+      email: vendorData.email,               // Vendor Email
+      category: vendorData.category,         // e.g. "Grocery", "Electronics"
+      address: vendorData.address,           // Full Shop Address
+      city: vendorData.city,
+      state: vendorData.state,
+      pincode: vendorData.pincode,
+      website: window.location.origin,       // Your External Website URL
+      externalVendorId: vendorData.id,       // Vendor ID on your website
+      status: "Verified",
+      commission: 250
+    })
+  });
+  return await response.json();
+}`;
+
+  const phpSnippet = `<?php
+// Paste in your external PHP website when a vendor saves a Referral ID:
+$payload = [
+  "referralId" => $referralId,
+  "vendorName" => $vendorName,
+  "shopName" => $shopName,
+  "mobile" => $mobile,
+  "email" => $email,
+  "category" => $category,
+  "address" => $address,
+  "city" => $city,
+  "state" => $state,
+  "pincode" => $pincode,
+  "website" => "${externalWebsiteUrl || 'https://your-vendor-website.com'}",
+  "externalVendorId" => $vendorId,
+  "status" => "Verified",
+  "commission" => 250
+];
+
+$ch = curl_init("${syncEndpointUrl}");
+curl_setopt_array($ch, [
+  CURLOPT_POST => true,
+  CURLOPT_RETURNTRANSFER => true,
+  CURLOPT_HTTPHEADER => [
+    "Content-Type: application/json",
+    "x-webhook-secret: PASTE_YOUR_WEBHOOK_SECRET_HERE"
+  ],
+  CURLOPT_POSTFIELDS => json_encode($payload)
+]);
+$result = curl_exec($ch);
+curl_close($ch);`;
+
+  const curlSnippet = `curl -X POST "${syncEndpointUrl}" \\
+  -H "Content-Type: application/json" \\
+  -H "x-webhook-secret: PASTE_YOUR_WEBHOOK_SECRET_HERE" \\
+  -d '{
+    "referralId": "REF-XXXXXX",
+    "vendorName": "Vendor Name",
+    "shopName": "Shop Name",
+    "mobile": "9876543210",
+    "category": "Retail",
+    "address": "Main Market Road",
+    "city": "Mumbai",
+    "state": "Maharashtra",
+    "pincode": "400001",
+    "website": "${externalWebsiteUrl || 'https://your-vendor-website.com'}",
+    "status": "Verified",
+    "commission": 250
+  }'`;
+
+  const activeSnippet = codeTab === 'js' ? jsSnippet : codeTab === 'php' ? phpSnippet : curlSnippet;
 
   return (
-    <div className="space-y-12 pb-24 max-w-7xl mx-auto animate-in fade-in duration-700">
-      <header className="flex flex-col md:flex-row md:items-end justify-between gap-8 bg-[#020617] p-12 lg:p-16 rounded-[60px] shadow-4xl overflow-hidden group">
-        <div className="absolute top-0 left-0 w-full h-full bg-[radial-gradient(circle_at_top_right,_rgba(79,70,229,0.15),_transparent_50%)]"></div>
-        <div className="absolute -right-20 -bottom-20 h-96 w-96 bg-indigo-600/5 rounded-full blur-[100px]"></div>
-        
-        <div className="relative z-10 space-y-4">
-           <div className="flex items-center gap-3">
-              <Badge className="bg-indigo-600 text-white border-none px-5 py-1.5 rounded-full font-black text-[10px] uppercase tracking-[0.3em] shadow-2xl">
-                 Master Hub Control
-              </Badge>
-              <Badge className="bg-white/5 text-slate-400 border border-white/10 px-4 py-1.5 rounded-full font-bold text-[10px] uppercase tracking-widest backdrop-blur-md">
-                 v4.0 API Node
-              </Badge>
-           </div>
-           <h1 className="text-5xl lg:text-7xl font-black text-white tracking-tighter uppercase leading-[0.85]">API <br/> Control <span className="text-indigo-600">Hub.</span></h1>
-           <p className="text-slate-400 font-medium text-lg max-w-xl">Centralized architecture to bridge Dukaango Software functionality with external Job Portal nodes.</p>
+    <div className="space-y-10 pb-24 max-w-7xl mx-auto animate-in fade-in duration-700">
+      <header className="flex flex-col md:flex-row md:items-end justify-between gap-6 box-3d-sky p-8 lg:p-10 rounded-[36px] text-slate-900 relative overflow-hidden">
+        <div className="space-y-3 relative z-10">
+          <Badge className="bg-gradient-to-r from-sky-600 to-indigo-600 text-white border-none px-4 py-1 rounded-full font-black text-[10px] uppercase tracking-widest shadow-sm">
+            External Website Referral Bridge
+          </Badge>
+          <h1 className="text-3xl lg:text-5xl font-black tracking-tight uppercase leading-none text-slate-950">
+            WEBSITE REFERRAL <span className="text-sky-700">SYNC HUB</span>
+          </h1>
+          <p className="text-slate-700 font-bold text-sm max-w-2xl">
+            अपनी दूसरी वेबसाइट को इस पोर्टल से जोड़ें — जैसे ही कोई वेंडर वहां किसी जॉब यूज़र का Referral ID डालेगा, उस वेंडर का नाम और पूरा डिटेल तुरंत इस पोर्टल में LIVE दिखने लगेगा।
+          </p>
         </div>
-        
-        <div className="relative z-10">
-            <Button onClick={generateNewCredentials} className="h-20 px-12 bg-white text-slate-900 hover:bg-slate-100 rounded-[32px] font-black uppercase text-[12px] tracking-[0.3em] shadow-3xl active:scale-95 transition-all border-b-8 border-slate-200">
-                <RefreshCw className="mr-4 h-6 w-6 text-indigo-600" /> Regen Credentials
-            </Button>
-        </div>
+        <Button asChild className="relative z-10 h-12 px-6 btn-3d-primary text-white rounded-2xl font-black uppercase text-xs tracking-widest">
+          <Link href="/admin/referrals">
+            View Synced Vendors <ArrowRight className="ml-2 h-4 w-4" />
+          </Link>
+        </Button>
       </header>
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-10">
-        <div className="lg:col-span-7 space-y-10">
-           <Card className="border-none shadow-sm rounded-[56px] overflow-hidden bg-white">
-              <CardHeader className="p-12 border-b border-slate-50 bg-slate-50/50 flex flex-row items-center justify-between">
-                 <div className="space-y-1">
-                    <CardTitle className="text-2xl font-black text-slate-900 uppercase tracking-tighter">Integration Signals</CardTitle>
-                    <CardDescription className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Master identifiers for Job Portal sync</CardDescription>
-                 </div>
-                 <Badge className="bg-emerald-100 text-emerald-700 border-none rounded-full px-4 py-1.5 font-black text-[10px] uppercase tracking-widest">Authorized</Badge>
-              </CardHeader>
-              <CardContent className="p-12 space-y-10">
-                 <div className="space-y-4">
-                    <Label className="text-[10px] font-black uppercase tracking-widest text-slate-400 ml-2">Application ID Node</Label>
-                    <div className="relative flex gap-2">
-                        <div className="relative flex-1">
-                           <Cpu className="absolute left-6 top-1/2 -translate-y-1/2 h-5 w-5 text-indigo-600" />
-                           <Input readOnly value="APP_DUKAANGO_7782" className="h-18 pl-16 rounded-[28px] border-none bg-slate-50 font-black text-lg shadow-inner" />
-                        </div>
-                        <Button variant="outline" size="icon" onClick={() => copyToClipboard('APP_DUKAANGO_7782', 'App ID')} className="h-18 w-18 rounded-[28px] border-4 border-slate-50"><Copy className="h-5 w-5" /></Button>
-                    </div>
-                 </div>
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
+        {/* Left: Bridge Config + Endpoints */}
+        <div className="lg:col-span-6 space-y-8">
+          <Card className="border-none shadow-sm rounded-[36px] bg-white overflow-hidden">
+            <CardHeader className="p-8 border-b border-slate-100 bg-slate-50/60 flex flex-row items-center justify-between gap-4">
+              <div>
+                <CardTitle className="text-xl font-black text-slate-900 uppercase">
+                  1. Bridge Credentials &amp; Endpoints
+                </CardTitle>
+                <CardDescription className="text-xs font-bold text-slate-500 mt-1">
+                  Save your secret key to activate real-time vendor syncing
+                </CardDescription>
+              </div>
+              <Badge
+                className={cn(
+                  'rounded-full px-3.5 py-1 font-black text-[10px] uppercase border-none',
+                  bridgeConfig?.enabled ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'
+                )}
+              >
+                {bridgeConfig?.enabled ? 'Bridge Active' : 'Not Saved Yet'}
+              </Badge>
+            </CardHeader>
+            <CardContent className="p-8 space-y-6">
+              <div className="space-y-2">
+                <Label className="text-[11px] font-black uppercase tracking-wider text-slate-600">
+                  Live Webhook Endpoint URL (POST)
+                </Label>
+                <div className="flex gap-2">
+                  <Input
+                    readOnly
+                    value={syncEndpointUrl}
+                    className="h-12 rounded-2xl bg-slate-50 border-2 border-slate-200 font-black text-xs text-slate-900"
+                  />
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="icon"
+                    onClick={() => copyText(syncEndpointUrl, 'Webhook URL')}
+                    className="h-12 w-12 rounded-2xl border-2 shrink-0"
+                  >
+                    <Copy className="h-4 w-4" />
+                  </Button>
+                </div>
+              </div>
 
-                 <div className="space-y-4">
-                    <Label className="text-[10px] font-black uppercase tracking-widest text-slate-400 ml-2">Master API Key (Public)</Label>
-                    <div className="relative flex gap-2">
-                        <div className="relative flex-1">
-                           <KeyRound className="absolute left-6 top-1/2 -translate-y-1/2 h-5 w-5 text-indigo-600" />
-                           <Input readOnly value={apiKey} className="h-18 pl-16 rounded-[28px] border-none bg-slate-50 font-black text-xs shadow-inner" />
-                        </div>
-                        <Button variant="outline" size="icon" onClick={() => copyToClipboard(apiKey, 'API Key')} className="h-18 w-18 rounded-[28px] border-4 border-slate-50"><Copy className="h-5 w-5" /></Button>
-                    </div>
-                 </div>
+              <div className="space-y-2">
+                <Label className="text-[11px] font-black uppercase tracking-wider text-slate-600">
+                  Optional Referral ID Verify URL (GET)
+                </Label>
+                <div className="flex gap-2">
+                  <Input
+                    readOnly
+                    value={verifyEndpointUrl}
+                    className="h-12 rounded-2xl bg-slate-50 border-2 border-slate-200 font-bold text-xs text-slate-700"
+                  />
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="icon"
+                    onClick={() => copyText(verifyEndpointUrl, 'Verify URL')}
+                    className="h-12 w-12 rounded-2xl border-2 shrink-0"
+                  >
+                    <Copy className="h-4 w-4" />
+                  </Button>
+                </div>
+              </div>
 
-                 <div className="space-y-4">
-                    <Label className="text-[10px] font-black uppercase tracking-widest text-slate-400 ml-2">Secret Signal (Private Node)</Label>
-                    <div className="relative flex gap-2">
-                        <div className="relative flex-1">
-                           <Lock className="absolute left-5 top-1/2 -translate-y-1/2 h-5 w-5 text-red-500" />
-                           <Input readOnly type="password" value={secretKey} className="h-18 pl-16 rounded-[28px] border-none bg-slate-50 font-black text-lg shadow-inner" />
-                        </div>
-                        <Button variant="outline" size="icon" onClick={() => copyToClipboard(secretKey, 'Secret Key')} className="h-18 w-18 rounded-[28px] border-4 border-slate-50"><Copy className="h-5 w-5" /></Button>
-                    </div>
-                 </div>
-              </CardContent>
-           </Card>
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <Label className="text-[11px] font-black uppercase tracking-wider text-slate-600 flex items-center gap-1.5">
+                    <KeyRound className="h-3.5 w-3.5 text-indigo-600" /> Webhook Secret Key (x-webhook-secret)
+                  </Label>
+                  <button
+                    type="button"
+                    onClick={() => setWebhookSecret(generateSecureSecret())}
+                    className="text-[11px] font-black text-indigo-600 hover:underline flex items-center gap-1 cursor-pointer"
+                  >
+                    <RefreshCw className="h-3 w-3" /> Regenerate
+                  </button>
+                </div>
+                <div className="flex gap-2">
+                  <div className="relative flex-1">
+                    <Lock className="absolute left-4 top-1/2 -translate-y-1/2 h-4 w-4 text-rose-500" />
+                    <Input
+                      type={showSecret ? 'text' : 'password'}
+                      value={webhookSecret}
+                      onChange={(e) => setWebhookSecret(e.target.value)}
+                      placeholder="Enter or generate strong secret key"
+                      className="h-12 pl-11 pr-11 rounded-2xl border-2 border-slate-200 font-black text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowSecret(!showSecret)}
+                      className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-900"
+                    >
+                      {showSecret ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    </button>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="icon"
+                    onClick={() => copyText(webhookSecret, 'Webhook Secret')}
+                    className="h-12 w-12 rounded-2xl border-2 shrink-0"
+                  >
+                    <Copy className="h-4 w-4" />
+                  </Button>
+                </div>
+              </div>
 
-           <Card className="border-none shadow-sm rounded-[56px] bg-[#0a0f1e] text-white p-12 lg:p-16 relative overflow-hidden group">
-              <div className="relative z-10 space-y-10">
-                 <div className="bg-indigo-600/20 w-fit p-6 rounded-[28px] border border-indigo-500/20 shadow-xl">
-                    <Fingerprint className="h-10 w-10 text-indigo-400 animate-pulse" />
-                 </div>
-                 <div className="space-y-6">
-                    <h3 className="text-4xl font-black uppercase tracking-tighter leading-none">Bridge <br/> Permissions.</h3>
-                    <p className="text-slate-400 text-lg font-medium leading-relaxed uppercase tracking-tighter max-lg">
-                        Define which Dukaango modules are visible inside the Job Portal. Only authorized nodes can bridge data.
+              <div className="space-y-2">
+                <Label className="text-[11px] font-black uppercase tracking-wider text-slate-600 flex items-center gap-1.5">
+                  <Globe className="h-3.5 w-3.5 text-blue-600" /> Your External Website URL (Optional)
+                </Label>
+                <Input
+                  value={externalWebsiteUrl}
+                  onChange={(e) => setExternalWebsiteUrl(e.target.value)}
+                  placeholder="https://your-existing-vendor-website.com"
+                  className="h-12 rounded-2xl border-2 border-slate-200 font-bold text-sm"
+                />
+              </div>
+
+              <div className="flex items-center justify-between p-4 rounded-2xl bg-slate-50 border border-slate-200">
+                <div>
+                  <p className="text-xs font-black text-slate-900 uppercase">Enable External Vendor Sync</p>
+                  <p className="text-[11px] font-bold text-slate-500">
+                    Allow your external website to push vendor details using this secret
+                  </p>
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={enabled ? 'default' : 'outline'}
+                  onClick={() => setEnabled(!enabled)}
+                  className={cn(
+                    'rounded-xl font-black uppercase text-[10px]',
+                    enabled && 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                  )}
+                >
+                  {enabled ? 'Enabled' : 'Disabled'}
+                </Button>
+              </div>
+
+              <Button
+                onClick={handleSaveConfig}
+                disabled={saving}
+                className="w-full h-13 bg-indigo-600 hover:bg-indigo-700 text-white rounded-2xl font-black uppercase text-xs tracking-widest shadow-lg"
+              >
+                {saving ? (
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                ) : (
+                  <Save className="mr-2 h-4 w-4" />
+                )}
+                Save Bridge Config
+              </Button>
+            </CardContent>
+          </Card>
+
+          {/* Live End-to-End Test Form */}
+          <Card className="border-none shadow-sm rounded-[36px] bg-white overflow-hidden">
+            <CardHeader className="p-8 border-b border-slate-100 bg-emerald-50/50">
+              <CardTitle className="text-xl font-black text-slate-900 uppercase flex items-center gap-2">
+                <Send className="h-5 w-5 text-emerald-600" /> 2. Live Webhook Test
+              </CardTitle>
+              <CardDescription className="text-xs font-bold text-slate-600 mt-1">
+                Test the exact external website API right here and watch the vendor appear live under that user&apos;s Referral ID
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="p-8">
+              <form onSubmit={handleRunLiveTest} className="space-y-4">
+                <div className="space-y-2">
+                  <Label className="text-[11px] font-black uppercase text-slate-600">
+                    Agent Referral ID *
+                  </Label>
+                  <Input
+                    value={testReferralId}
+                    onChange={(e) => setTestReferralId(e.target.value)}
+                    placeholder="e.g. REF-XXXXXX"
+                    className="h-11 rounded-xl border-2 border-slate-200 font-black uppercase"
+                  />
+                  {availableReferralIds.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      {availableReferralIds.slice(0, 6).map((item) => (
+                        <button
+                          key={item.code}
+                          type="button"
+                          onClick={() => setTestReferralId(item.code)}
+                          className="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-black text-[10px] uppercase cursor-pointer"
+                        >
+                          {item.code} ({item.name})
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                  <div className="space-y-1.5">
+                    <Label className="text-[11px] font-black uppercase text-slate-600">Vendor Owner Name *</Label>
+                    <Input
+                      value={testVendorName}
+                      onChange={(e) => setTestVendorName(e.target.value)}
+                      placeholder="Vendor full name"
+                      className="h-11 rounded-xl border-2 border-slate-200 font-bold"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label className="text-[11px] font-black uppercase text-slate-600">Shop Name *</Label>
+                    <Input
+                      value={testShopName}
+                      onChange={(e) => setTestShopName(e.target.value)}
+                      placeholder="Shop / Business name"
+                      className="h-11 rounded-xl border-2 border-slate-200 font-bold"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label className="text-[11px] font-black uppercase text-slate-600">Mobile</Label>
+                    <Input
+                      value={testMobile}
+                      onChange={(e) => setTestMobile(e.target.value)}
+                      placeholder="9876543210"
+                      className="h-11 rounded-xl border-2 border-slate-200 font-bold"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label className="text-[11px] font-black uppercase text-slate-600">City</Label>
+                    <Input
+                      value={testCity}
+                      onChange={(e) => setTestCity(e.target.value)}
+                      placeholder="City"
+                      className="h-11 rounded-xl border-2 border-slate-200 font-bold"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                  <div className="space-y-1.5">
+                    <Label className="text-[11px] font-black uppercase text-slate-600">Address</Label>
+                    <Input
+                      value={testAddress}
+                      onChange={(e) => setTestAddress(e.target.value)}
+                      placeholder="Shop address"
+                      className="h-11 rounded-xl border-2 border-slate-200 font-bold"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label className="text-[11px] font-black uppercase text-slate-600">Source Website</Label>
+                    <Input
+                      value={testWebsite}
+                      onChange={(e) => setTestWebsite(e.target.value)}
+                      placeholder="https://myvendorwebsite.com"
+                      className="h-11 rounded-xl border-2 border-slate-200 font-bold"
+                    />
+                  </div>
+                </div>
+
+                <Button
+                  type="submit"
+                  disabled={testing}
+                  className="w-full h-12 bg-emerald-600 hover:bg-emerald-700 text-white rounded-2xl font-black uppercase text-xs tracking-widest"
+                >
+                  {testing ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Send className="mr-2 h-4 w-4" />}
+                  Send Live Test Vendor Sync
+                </Button>
+
+                {testResult && (
+                  <div
+                    className={cn(
+                      'p-4 rounded-2xl border-2 text-xs font-bold',
+                      testResult.ok
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                        : 'bg-rose-50 border-rose-200 text-rose-800'
+                    )}
+                  >
+                    <p className="font-black uppercase mb-1">
+                      {testResult.ok ? 'Success' : 'Failed'}
                     </p>
-                 </div>
-                 <div className="grid grid-cols-2 gap-4">
-                    <ModuleToggle label="Billing Node" active={true} />
-                    <ModuleToggle label="Staff Matrix" active={false} />
-                    <ModuleToggle label="Global Reports" active={true} />
-                    <ModuleToggle label="LMS Training" active={true} />
-                 </div>
-              </div>
-              <div className="absolute -right-16 -bottom-16 h-80 w-80 opacity-5 rotate-12 transition-transform group-hover:scale-110 duration-1000">
-                <Layers className="h-full w-full" />
-              </div>
-           </Card>
+                    <p>{testResult.message}</p>
+                  </div>
+                )}
+              </form>
+            </CardContent>
+          </Card>
         </div>
 
-        <div className="lg:col-span-5 space-y-10">
-           <Card className="border-none shadow-3xl rounded-[56px] bg-slate-900 text-white overflow-hidden flex flex-col h-full">
-              <CardHeader className="p-12 border-b border-white/5 bg-gradient-to-r from-[#1a1f3c] to-[#0a0f1e]">
-                 <div className="flex items-center gap-4">
-                    <div className="h-12 w-12 bg-blue-600 rounded-2xl flex items-center justify-center text-white shadow-xl">
-                       <Code className="h-6 w-6" />
-                    </div>
-                    <div>
-                       <CardTitle className="text-xl font-black uppercase tracking-tight leading-none">JS SDK Injector</CardTitle>
-                       <CardDescription className="text-[10px] font-bold text-slate-500 uppercase tracking-widest mt-2">Paste this code in your Job Portal</CardDescription>
-                    </div>
-                 </div>
-              </CardHeader>
-              <CardContent className="p-12 space-y-10 flex-1">
-                 <div className="space-y-6">
-                    <div className="flex items-center justify-between">
-                       <p className="text-[10px] font-black text-blue-400 uppercase tracking-[0.2em]">Step 1: HTML Integration</p>
-                    </div>
-                    <div className="bg-black/40 p-6 rounded-3xl border border-white/5 font-mono text-[11px] text-emerald-400 shadow-inner overflow-x-auto leading-relaxed">
-                       <code>
-                          &lt;script src=&quot;https://cdn.dukaango.com/v4/sdk.js&quot;&gt;&lt;/script&gt;
-                       </code>
-                    </div>
-                 </div>
+        {/* Right: Copy-Paste Code for External Website */}
+        <div className="lg:col-span-6">
+          <Card className="border-none shadow-2xl rounded-[36px] bg-slate-950 text-white overflow-hidden h-full flex flex-col">
+            <CardHeader className="p-8 border-b border-white/10">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div className="flex items-center gap-3">
+                  <div className="h-11 w-11 bg-indigo-600 rounded-2xl flex items-center justify-center">
+                    <Code className="h-5 w-5 text-white" />
+                  </div>
+                  <div>
+                    <CardTitle className="text-xl font-black uppercase tracking-tight">
+                      3. External Website Code
+                    </CardTitle>
+                    <CardDescription className="text-xs font-bold text-slate-400 mt-0.5">
+                      Paste this in your existing website where vendors enter a Referral ID
+                    </CardDescription>
+                  </div>
+                </div>
 
-                 <div className="space-y-6">
-                    <div className="flex items-center justify-between">
-                       <p className="text-[10px] font-black text-blue-400 uppercase tracking-[0.2em]">Step 2: Initialization</p>
-                    </div>
-                    <div className="bg-black/40 p-8 rounded-[40px] border border-white/5 font-mono text-[11px] text-indigo-300 shadow-inner overflow-x-auto leading-relaxed h-[220px]">
-                       <pre>
-{`Dukaango.init({
-  appId: "APP_DUKAANGO_7782",
-  apiKey: "${apiKey}",
-  options: {
-    container: "#dukaango-hub",
-    responsive: true,
-    modules: ["billing", "lms"]
-  }
-});`}
-                       </pre>
-                    </div>
-                 </div>
-              </CardContent>
-              <CardFooter className="p-10 border-t border-white/5 flex justify-center bg-black/20">
-                 <p className="text-[8px] font-black text-slate-600 uppercase tracking-[0.4em] flex items-center gap-2">
-                    <ShieldCheck className="h-3 w-3" /> Encrypted Signal Bridge Active
-                 </p>
-              </CardFooter>
-           </Card>
+                <div className="flex gap-1.5 bg-slate-900 p-1 rounded-xl border border-white/10">
+                  {(['js', 'php', 'curl'] as const).map((tab) => (
+                    <button
+                      key={tab}
+                      type="button"
+                      onClick={() => setCodeTab(tab)}
+                      className={cn(
+                        'px-3 py-1.5 rounded-lg text-[10px] font-black uppercase cursor-pointer transition',
+                        codeTab === tab ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
+                      )}
+                    >
+                      {tab === 'js' ? 'JavaScript' : tab === 'php' ? 'PHP' : 'cURL'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </CardHeader>
+
+            <CardContent className="p-8 space-y-6 flex-1 flex flex-col">
+              <div className="rounded-2xl bg-indigo-950/60 border border-indigo-500/30 p-4 text-xs font-bold text-indigo-100 space-y-1.5">
+                <p className="font-black uppercase text-indigo-300 flex items-center gap-1.5">
+                  <Link2 className="h-3.5 w-3.5" /> कैसे काम करता है (How It Works):
+                </p>
+                <p>1. इस पोर्टल के हर जॉब यूज़र के पास अपना खुद का Referral ID होता है (My Referral ID पेज पर)।</p>
+                <p>2. जब वह Referral ID आपकी दूसरी वेबसाइट पर कोई वेंडर डालता है, तो आपकी वेबसाइट नीचे वाला API कॉल भेजती है।</p>
+                <p>3. तुरंत उस वेंडर का पूरा नाम, शॉप, मोबाइल, पता और वेबसाइट डिटेल यहाँ यूज़र के डैशबोर्ड और एडमिन पैनल में LIVE दिखने लगता है।</p>
+              </div>
+
+              <div className="relative flex-1">
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => copyText(activeSnippet, 'Integration Code')}
+                  className="absolute top-3 right-3 bg-white/10 hover:bg-white/20 text-white border border-white/15 rounded-xl font-black uppercase text-[10px]"
+                >
+                  <Copy className="h-3.5 w-3.5 mr-1.5" /> Copy Code
+                </Button>
+                <pre className="bg-black/60 p-6 pt-14 rounded-2xl border border-white/10 font-mono text-xs text-emerald-300 overflow-x-auto leading-relaxed h-full min-h-[360px]">
+                  <code>{activeSnippet}</code>
+                </pre>
+              </div>
+
+              <div className="flex items-center gap-2 text-[11px] font-bold text-slate-400 pt-2">
+                <ShieldCheck className="h-4 w-4 text-emerald-400 shrink-0" />
+                <span>
+                  Cryptographically verified with single-use SHA-256 signature. Replace{' '}
+                  <code className="text-white">PASTE_YOUR_WEBHOOK_SECRET_HERE</code> with your saved secret key above.
+                </span>
+              </div>
+            </CardContent>
+          </Card>
         </div>
       </div>
     </div>
   );
-}
-
-function ModuleToggle({ label, active }: any) {
-    return (
-        <div className={cn(
-            "p-5 rounded-2xl border-2 flex items-center justify-between transition-all cursor-pointer group/node",
-            active ? "bg-white/10 border-indigo-500/50" : "bg-transparent border-white/5 opacity-40 hover:opacity-100"
-        )}>
-            <div className="flex items-center gap-3">
-                <div className={cn("h-2 w-2 rounded-full", active ? "bg-emerald-500 shadow-[0_0_10px_rgba(16,185,129,0.8)]" : "bg-slate-700")}></div>
-                <span className="text-[10px] font-black uppercase tracking-widest">{label}</span>
-            </div>
-            {active ? <CheckCircle2 className="h-4 w-4 text-emerald-500" /> : <div className="h-4 w-4" />}
-        </div>
-    )
 }

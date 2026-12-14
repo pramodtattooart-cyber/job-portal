@@ -1,28 +1,36 @@
-
 'use client';
 
 import React, { createContext, useState, useEffect, useCallback } from 'react';
-import { useLocalStorage } from '@/hooks/useLocalStorage';
-import type { Vendor, CandidateProfile } from '@/lib/types';
 import { useToast } from '@/hooks/use-toast';
 import { useRouter } from 'next/navigation';
-import { useAuth as useFirebaseAuth, useFirestore } from '@/firebase'; 
-import { 
-  signInWithEmailAndPassword, 
+import { useAuth as useFirebaseAuth, useFirestore } from '@/firebase';
+import {
+  signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
-  signOut, 
+  signOut,
   onAuthStateChanged,
   GoogleAuthProvider,
   signInWithPopup,
   updatePassword,
   updateProfile,
-  sendPasswordResetEmail
+  sendPasswordResetEmail,
 } from 'firebase/auth';
 import { doc, setDoc, getDoc } from 'firebase/firestore';
+import {
+  ADMIN_EMAILS,
+  isAdminEmail,
+  resolveAuthoritativeRole,
+  type PlatformRole,
+} from '@/lib/rbac';
+import {
+  buildCleanAgentId,
+  ensureAccountIds,
+  reserveUniqueReferId,
+} from '@/lib/id-generator';
 
-const VENDORS_STORAGE_KEY = 'dukaango-vendors';
+export { ADMIN_EMAILS, isAdminEmail };
+
 const SETTINGS_UNLOCKED_KEY = 'dukaango-settings-unlocked';
-const GUEST_SESSION_KEY = 'jobconnect-guest-session';
 
 interface AuthErrorState {
   code?: string;
@@ -35,7 +43,6 @@ interface AuthContextType {
   login: (email: string, password: string) => Promise<boolean>;
   signup: (data: any) => Promise<boolean>;
   signInWithGoogle: () => Promise<boolean>;
-  continueAsGuest: (role?: 'candidate' | 'admin') => Promise<boolean>;
   resetPassword: (email: string) => Promise<boolean>;
   logout: () => void;
   updateCurrentUser: (updatedData: Partial<any>, showToast?: boolean) => void;
@@ -49,7 +56,6 @@ export const AuthContext = createContext<AuthContextType | null>(null);
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const auth = useFirebaseAuth();
   const db = useFirestore();
-  const [vendors, setVendors] = useLocalStorage<any[]>(VENDORS_STORAGE_KEY, []);
   const [currentUser, setCurrentUser] = useState<any | null>(null);
   const [loading, setLoading] = useState(true);
   const [domainError, setDomainError] = useState<string | null>(null);
@@ -61,68 +67,107 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setAuthError(null);
   }, []);
 
-  // Handle Auth State Changes
+  // Real Firebase Auth listener — no guest/local bypasses
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(
       auth,
       async (firebaseUser) => {
         try {
           if (firebaseUser) {
-            if (typeof window !== 'undefined') {
-              sessionStorage.removeItem(GUEST_SESSION_KEY);
+            let hasAdminClaim = false;
+            try {
+              const tokenRes = await firebaseUser.getIdTokenResult();
+              hasAdminClaim = Boolean(tokenRes?.claims?.admin === true);
+            } catch {
+              hasAdminClaim = false;
             }
+
+            const verifiedRole: PlatformRole = resolveAuthoritativeRole({
+              email: firebaseUser.email,
+              hasAdminClaim,
+            });
+
             if (db) {
               const docRef = doc(db, 'candidates', firebaseUser.uid);
               const docSnap = await getDoc(docRef);
 
               if (docSnap.exists()) {
                 const firestoreData = docSnap.data();
-                const userData = {
+                const displayName = firestoreData.name || firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'User';
+
+                const ensured = await ensureAccountIds(db, {
+                  uid: firebaseUser.uid,
+                  displayName,
+                  email: firebaseUser.email,
+                  existingCandidateId: firestoreData.candidateId,
+                  existingReferralId: firestoreData.referralId,
+                });
+
+                setCurrentUser({
                   uid: firebaseUser.uid,
                   id: firebaseUser.uid,
-                  role: firestoreData.role || (firebaseUser.email === 'admin@jobconnect.pro' ? 'admin' : 'candidate'),
-                  ownerName: firestoreData.name || firebaseUser.displayName || 'User',
+                  role: verifiedRole,
+                  ownerName: displayName,
                   businessName: firestoreData.businessName || '',
                   email: firebaseUser.email || '',
                   status: 'Active',
-                  isGuest: Boolean(firestoreData.isGuest || firebaseUser.email?.endsWith('@guest.jobconnect.pro')),
-                  myVendorId: firebaseUser.uid
-                };
-                setCurrentUser(userData);
+                  myVendorId: firebaseUser.uid,
+                  referralId: ensured.referralId,
+                  candidateId: ensured.candidateId,
+                });
               } else {
-                // Fallback for new social or auth users without a Firestore doc yet
-                const isGuestEmail = Boolean(firebaseUser.email?.endsWith('@guest.jobconnect.pro'));
-                const role = firebaseUser.email === 'admin@jobconnect.pro' ? 'admin' : 'candidate';
-                const userData = {
+                const displayName = firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'User';
+                const ensured = await ensureAccountIds(db, {
+                  uid: firebaseUser.uid,
+                  displayName,
+                  email: firebaseUser.email,
+                });
+                await setDoc(
+                  docRef,
+                  {
+                    uid: firebaseUser.uid,
+                    role: verifiedRole,
+                    name: displayName,
+                    email: firebaseUser.email || '',
+                    candidateId: ensured.candidateId,
+                    referralId: ensured.referralId,
+                    walletBalance: 0,
+                    totalEarnings: 0,
+                    trainingProgress: 0,
+                    kycStatus: 'Not Started',
+                    createdAt: new Date().toISOString(),
+                  },
+                  { merge: true }
+                ).catch(() => {});
+
+                setCurrentUser({
                   uid: firebaseUser.uid,
                   id: firebaseUser.uid,
-                  role,
-                  ownerName: firebaseUser.displayName || (isGuestEmail ? 'Guest User' : 'Partner User'),
+                  role: verifiedRole,
+                  ownerName: displayName,
                   email: firebaseUser.email || '',
                   status: 'Active',
-                  isGuest: isGuestEmail,
-                  myVendorId: firebaseUser.uid
-                };
-                setCurrentUser(userData);
+                  myVendorId: firebaseUser.uid,
+                  referralId: ensured.referralId,
+                  candidateId: ensured.candidateId,
+                });
               }
+            } else {
+              setCurrentUser({
+                uid: firebaseUser.uid,
+                id: firebaseUser.uid,
+                role: verifiedRole,
+                ownerName: firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'User',
+                email: firebaseUser.email || '',
+                status: 'Active',
+                myVendorId: firebaseUser.uid,
+              });
             }
           } else {
-            let restoredGuest: any = null;
             if (typeof window !== 'undefined') {
-              const rawGuest = sessionStorage.getItem(GUEST_SESSION_KEY);
-              if (rawGuest) {
-                try {
-                  restoredGuest = JSON.parse(rawGuest);
-                } catch (parseErr) {
-                  console.error('Error parsing guest session:', parseErr);
-                  sessionStorage.removeItem(GUEST_SESSION_KEY);
-                }
-              }
-              if (!restoredGuest) {
-                sessionStorage.removeItem(SETTINGS_UNLOCKED_KEY);
-              }
+              sessionStorage.removeItem(SETTINGS_UNLOCKED_KEY);
             }
-            setCurrentUser(restoredGuest);
+            setCurrentUser(null);
           }
         } catch (error) {
           console.error('Auth state synchronization error:', error);
@@ -138,293 +183,176 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return () => unsubscribe();
   }, [auth, db]);
 
-  const signup = useCallback(async (data: any): Promise<boolean> => {
-    if (!db) return false;
-    setAuthError(null);
-    const normalizedEmail = (data.email || '').trim().toLowerCase();
-    try {
-      const userCredential = await createUserWithEmailAndPassword(auth, normalizedEmail, data.password);
-      const user = userCredential.user;
-      
-      await updateProfile(user, { displayName: data.ownerName });
+  const signup = useCallback(
+    async (data: any): Promise<boolean> => {
+      if (!db) return false;
+      setAuthError(null);
+      const normalizedEmail = (data.email || '').trim().toLowerCase();
+      try {
+        const userCredential = await createUserWithEmailAndPassword(auth, normalizedEmail, data.password);
+        const user = userCredential.user;
 
-      // Identify role
-      const role = data.role || (normalizedEmail === 'admin@jobconnect.pro' ? 'admin' : 'candidate');
+        const cleanName = (data.ownerName || '').trim() || normalizedEmail.split('@')[0];
+        await updateProfile(user, { displayName: cleanName });
 
-      // Create profile in Firestore (Master Record)
-      const profileData: any = {
-        uid: user.uid,
-        role: role,
-        candidateId: 'JC-' + Math.random().toString(36).substr(2, 4).toUpperCase(),
-        name: data.ownerName,
-        businessName: data.businessName || '',
-        email: normalizedEmail,
-        phone: data.phone || '',
-        walletBalance: 0,
-        totalEarnings: 0,
-        trainingProgress: 0,
-        kycStatus: 'Not Started',
-        isGuest: Boolean(data.isGuest),
-        createdAt: new Date().toISOString()
-      };
+        // Role is strictly derived from verified admin allowlist — never self-escalated
+        const role: PlatformRole = resolveAuthoritativeRole({ email: normalizedEmail });
 
-      await setDoc(doc(db, 'candidates', user.uid), profileData);
-      setCurrentUser({
-        uid: user.uid,
-        id: user.uid,
-        role,
-        ownerName: data.ownerName || 'User',
-        businessName: data.businessName || '',
-        email: normalizedEmail,
-        status: 'Active',
-        isGuest: Boolean(data.isGuest),
-        myVendorId: user.uid
-      });
-      
-      toast({ title: 'Registration Successful', description: `Your ${role} account is now active.` });
-      return true;
-    } catch (error: any) {
-      const code = error?.code as string | undefined;
-      let errorMsg = 'Could not initialize account. Please try again.';
+        const generatedCandId = buildCleanAgentId();
+        const nowIso = new Date().toISOString();
 
-      if (code === 'auth/email-already-in-use') {
-        errorMsg = 'This email is already registered. Please sign in instead.';
-      } else if (code === 'auth/invalid-email') {
-        errorMsg = 'Please enter a valid email address.';
-      } else if (code === 'auth/weak-password') {
-        errorMsg = 'Password is too weak. Please use at least 6 characters.';
-      } else if (code === 'auth/operation-not-allowed') {
-        errorMsg = 'Email/password registration is currently unavailable.';
-      } else if (error?.message) {
-        errorMsg = error.message;
-      }
+        const profileData = {
+          uid: user.uid,
+          role,
+          candidateId: generatedCandId,
+          referralId: '',
+          name: cleanName,
+          businessName: (data.businessName || '').trim(),
+          email: normalizedEmail,
+          phone: (data.phone || '').trim(),
+          walletBalance: 0,
+          totalEarnings: 0,
+          trainingProgress: 0,
+          kycStatus: 'Not Started',
+          createdAt: nowIso,
+        };
 
-      const isExpectedUserError =
-        code === 'auth/email-already-in-use' ||
-        code === 'auth/invalid-email' ||
-        code === 'auth/weak-password';
+        await setDoc(doc(db, 'candidates', user.uid), profileData);
 
-      if (isExpectedUserError) {
-        console.warn('Signup validation notice:', code);
-      } else {
-        console.error('Signup error:', error);
-      }
+        const reserved = await reserveUniqueReferId(db, {
+          uid: user.uid,
+          displayName: cleanName,
+          email: normalizedEmail,
+          candidateId: generatedCandId,
+        });
+        const generatedRefId = reserved.referId || `DG-${user.uid.slice(0, 6).toUpperCase()}`;
 
-      setAuthError({ code, message: errorMsg });
-      toast({
-        title: code === 'auth/email-already-in-use' ? 'Account Already Exists' : 'Registration Failed',
-        description: errorMsg,
-        variant: 'destructive'
-      });
-      return false;
-    }
-  }, [auth, db, toast]);
+        setCurrentUser({
+          uid: user.uid,
+          id: user.uid,
+          role,
+          ownerName: cleanName,
+          businessName: profileData.businessName,
+          email: normalizedEmail,
+          status: 'Active',
+          myVendorId: user.uid,
+          referralId: generatedRefId,
+          candidateId: generatedCandId,
+        });
 
-  const login = useCallback(async (email: string, password: string): Promise<boolean> => {
-    setAuthError(null);
-    const normalizedEmail = (email || '').trim().toLowerCase();
-    try {
-      const credential = await signInWithEmailAndPassword(auth, normalizedEmail, password);
-      if (db && credential.user) {
-        const docRef = doc(db, 'candidates', credential.user.uid);
-        const docSnap = await getDoc(docRef);
-        if (!docSnap.exists()) {
-          const role = normalizedEmail === 'admin@jobconnect.pro' ? 'admin' : 'candidate';
-          await setDoc(docRef, {
-            uid: credential.user.uid,
-            role,
-            candidateId: 'JC-' + Math.random().toString(36).substr(2, 4).toUpperCase(),
-            name: credential.user.displayName || normalizedEmail.split('@')[0],
-            email: normalizedEmail,
-            walletBalance: 0,
-            totalEarnings: 0,
-            trainingProgress: 0,
-            kycStatus: 'Not Started',
-            createdAt: new Date().toISOString()
-          });
+        toast({
+          title: `Account Created! ID: ${generatedRefId}`,
+          description: `आपका अकाउंट और Refer ID (${generatedRefId}) सफलतापूर्वक बन गया है।`,
+        });
+        return true;
+      } catch (error: any) {
+        const code = error?.code as string | undefined;
+        let errorMsg = 'Could not create account. Please try again.';
+
+        if (code === 'auth/email-already-in-use') {
+          errorMsg = 'यह ईमेल पहले से रजिस्टर्ड है। कृपया Sign In करें।';
+        } else if (code === 'auth/invalid-email') {
+          errorMsg = 'कृपया सही ईमेल पता दर्ज करें।';
+        } else if (code === 'auth/weak-password') {
+          errorMsg = 'पासवर्ड कम से कम 6 अक्षरों का होना चाहिए।';
+        } else if (code === 'auth/operation-not-allowed') {
+          errorMsg = 'Email/Password sign-up is disabled in Firebase Console. Please enable Email/Password sign-in provider.';
+        } else if (error?.message) {
+          errorMsg = error.message;
         }
+
+        setAuthError({ code, message: errorMsg });
+        toast({
+          title: code === 'auth/email-already-in-use' ? 'Account Already Exists' : 'Registration Failed',
+          description: errorMsg,
+          variant: 'destructive',
+        });
+        return false;
       }
-      toast({ title: 'Welcome Back!', description: 'Signed in successfully.' });
-      return true;
-    } catch (error: any) {
-      const code = error?.code as string | undefined;
-      const isDemoEmail = normalizedEmail === 'admin@jobconnect.pro' || normalizedEmail === 'candidate@jobconnect.pro';
+    },
+    [auth, db, toast]
+  );
 
-      if ((code === 'auth/user-not-found' || code === 'auth/invalid-credential') && isDemoEmail && password === 'password123') {
-        try {
-          toast({ title: 'Initializing Demo Account...', description: 'Setting up testing environment in cloud.' });
-          const created = await signup({
-            email: normalizedEmail,
-            password,
-            ownerName: normalizedEmail.split('@')[0].toUpperCase(),
-            businessName: normalizedEmail.includes('admin') ? 'JobForce Pro Admin' : '',
-            phone: '9876543210',
-            role: normalizedEmail.includes('admin') ? 'admin' : 'candidate'
-          });
-          if (created) return true;
-        } catch (demoError) {
-          console.error('Demo account initialization error:', demoError);
-        }
-      }
-
-      let errorMsg = 'Invalid email or password. Please check your credentials and try again.';
-      if (code === 'auth/too-many-requests') {
-        errorMsg = 'Too many failed sign-in attempts. Please wait a moment and try again.';
-      } else if (code === 'auth/invalid-email') {
-        errorMsg = 'Please enter a valid email address.';
-      }
-
-      const isExpectedUserError =
-        code === 'auth/invalid-credential' ||
-        code === 'auth/wrong-password' ||
-        code === 'auth/user-not-found' ||
-        code === 'auth/invalid-email' ||
-        code === 'auth/too-many-requests';
-
-      if (isExpectedUserError) {
-        console.warn('Login authentication notice:', code);
-      } else {
-        console.error('Login error:', error);
-      }
-
-      setAuthError({ code, message: errorMsg });
-      toast({ title: 'Access Denied', description: errorMsg, variant: 'destructive' });
-      return false;
-    }
-  }, [auth, db, toast, signup]);
-
-  const continueAsGuest = useCallback(async (role: 'candidate' | 'admin' = 'candidate'): Promise<boolean> => {
-    setAuthError(null);
-    const isGuestAdmin = role === 'admin';
-    const randomTag = Math.random().toString(36).substring(2, 7).toUpperCase();
-    const guestEmail = `guest.${role}.${Date.now()}.${randomTag.toLowerCase()}@guest.jobconnect.pro`;
-    const guestPassword = `Guest@${Date.now()}${randomTag}`;
-
-    try {
-      let firebaseUser = null;
-
-      // For Guest Admin, try the demo admin credentials first so admin Firestore write rules work if available
-      if (isGuestAdmin) {
-        try {
-          const demoCred = await signInWithEmailAndPassword(auth, 'admin@jobconnect.pro', 'password123');
-          firebaseUser = demoCred.user;
-        } catch {
-          try {
-            const newAdminCred = await createUserWithEmailAndPassword(auth, 'admin@jobconnect.pro', 'password123');
-            firebaseUser = newAdminCred.user;
-          } catch {
-            // Fall through to creating a unique guest admin account
+  const login = useCallback(
+    async (email: string, password: string): Promise<boolean> => {
+      setAuthError(null);
+      const normalizedEmail = (email || '').trim().toLowerCase();
+      try {
+        const credential = await signInWithEmailAndPassword(auth, normalizedEmail, password);
+        if (db && credential.user) {
+          const docRef = doc(db, 'candidates', credential.user.uid);
+          const docSnap = await getDoc(docRef);
+          if (!docSnap.exists()) {
+            const role: PlatformRole = resolveAuthoritativeRole({ email: normalizedEmail });
+            const displayName = credential.user.displayName || normalizedEmail.split('@')[0];
+            const cleanCandId = buildCleanAgentId();
+            await setDoc(docRef, {
+              uid: credential.user.uid,
+              role,
+              candidateId: cleanCandId,
+              name: displayName,
+              email: normalizedEmail,
+              walletBalance: 0,
+              totalEarnings: 0,
+              trainingProgress: 0,
+              kycStatus: 'Not Started',
+              createdAt: new Date().toISOString(),
+            });
+            await reserveUniqueReferId(db, {
+              uid: credential.user.uid,
+              displayName,
+              email: normalizedEmail,
+              candidateId: cleanCandId,
+            }).catch(() => {});
           }
         }
-      }
+        toast({ title: 'Login Successful!', description: 'आपका अकाउंट लॉगिन हो गया है।' });
+        return true;
+      } catch (error: any) {
+        const code = error?.code as string | undefined;
+        let errorMsg = 'गलत ईमेल या पासवर्ड। कृपया सही जानकारी डालें या नया अकाउंट बनाएं।';
+        if (code === 'auth/too-many-requests') {
+          errorMsg = 'बहुत अधिक गलत प्रयास हुए हैं। कृपया थोड़ी देर बाद कोशिश करें।';
+        } else if (code === 'auth/invalid-email') {
+          errorMsg = 'कृपया सही ईमेल पता दर्ज करें।';
+        }
 
-      if (!firebaseUser) {
-        const guestCred = await createUserWithEmailAndPassword(auth, guestEmail, guestPassword);
-        firebaseUser = guestCred.user;
+        setAuthError({ code, message: errorMsg });
+        toast({ title: 'Login Failed', description: errorMsg, variant: 'destructive' });
+        return false;
       }
+    },
+    [auth, db, toast]
+  );
 
-      const displayName = isGuestAdmin ? 'Guest Admin' : `Guest User ${randomTag}`;
+  const resetPassword = useCallback(
+    async (email: string): Promise<boolean> => {
+      const normalizedEmail = (email || '').trim().toLowerCase();
+      if (!normalizedEmail) {
+        setAuthError({ code: 'auth/missing-email', message: 'पासवर्ड रीसेट करने के लिए पहले ईमेल पता लिखें।' });
+        return false;
+      }
+      setAuthError(null);
       try {
-        await updateProfile(firebaseUser, { displayName });
-      } catch (profileErr) {
-        console.error('Guest profile displayName update error:', profileErr);
+        await sendPasswordResetEmail(auth, normalizedEmail);
+        toast({
+          title: 'Reset Link Sent',
+          description: `पासवर्ड रीसेट लिंक ${normalizedEmail} पर भेज दिया गया है।`,
+        });
+        return true;
+      } catch (error: any) {
+        const code = error?.code as string | undefined;
+        const msg =
+          code === 'auth/invalid-email'
+            ? 'कृपया सही ईमेल पता दर्ज करें।'
+            : 'पासवर्ड रीसेट ईमेल नहीं भेजा जा सका। कृपया ईमेल जांचें।';
+        setAuthError({ code, message: msg });
+        toast({ title: 'Reset Failed', description: msg, variant: 'destructive' });
+        return false;
       }
-
-      const guestProfile = {
-        uid: firebaseUser.uid,
-        role,
-        candidateId: `GUEST-${randomTag}`,
-        name: displayName,
-        businessName: isGuestAdmin ? 'JobConnect Pro Demo Agency' : '',
-        email: firebaseUser.email || guestEmail,
-        phone: '9876543210',
-        hometown: 'Mumbai, India',
-        upiId: 'guest@upi',
-        walletBalance: 1250,
-        totalEarnings: 2500,
-        trainingProgress: 100,
-        kycStatus: 'Verified',
-        isGuest: true,
-        createdAt: new Date().toISOString()
-      };
-
-      if (db) {
-        await setDoc(doc(db, 'candidates', firebaseUser.uid), guestProfile, { merge: true });
-      }
-
-      setCurrentUser({
-        uid: firebaseUser.uid,
-        id: firebaseUser.uid,
-        role,
-        ownerName: displayName,
-        businessName: guestProfile.businessName,
-        email: guestProfile.email,
-        status: 'Active',
-        isGuest: true,
-        myVendorId: firebaseUser.uid
-      });
-
-      toast({
-        title: isGuestAdmin ? 'Guest Admin Active' : 'Guest Account Active',
-        description: `Exploring as ${displayName}. You can test all sections now.`
-      });
-      return true;
-    } catch (error) {
-      console.error('Guest account creation error, falling back to local guest mode:', error);
-      // Fallback to local guest session so user is never blocked from checking the app
-      const localGuest = {
-        uid: `local-guest-${randomTag}`,
-        id: `local-guest-${randomTag}`,
-        role,
-        ownerName: isGuestAdmin ? 'Guest Admin' : 'Guest User',
-        businessName: isGuestAdmin ? 'JobConnect Pro Demo' : '',
-        email: guestEmail,
-        status: 'Active',
-        isGuest: true,
-        myVendorId: `local-guest-${randomTag}`
-      };
-      if (typeof window !== 'undefined') {
-        sessionStorage.setItem(GUEST_SESSION_KEY, JSON.stringify(localGuest));
-      }
-      setCurrentUser(localGuest);
-      toast({
-        title: 'Guest Preview Ready',
-        description: `Entered as ${localGuest.ownerName}.`
-      });
-      return true;
-    }
-  }, [auth, db, toast]);
-
-  const resetPassword = useCallback(async (email: string): Promise<boolean> => {
-    const normalizedEmail = (email || '').trim().toLowerCase();
-    if (!normalizedEmail) {
-      setAuthError({ code: 'auth/missing-email', message: 'Please enter your email address first to reset your password.' });
-      return false;
-    }
-    setAuthError(null);
-    try {
-      await sendPasswordResetEmail(auth, normalizedEmail);
-      toast({
-        title: 'Reset Link Sent',
-        description: `Password reset instructions have been sent to ${normalizedEmail}.`
-      });
-      return true;
-    } catch (error: any) {
-      const code = error?.code as string | undefined;
-      if (code === 'auth/invalid-email' || code === 'auth/user-not-found') {
-        console.warn('Password reset notice:', code);
-      } else {
-        console.error('Password reset error:', error);
-      }
-      const msg =
-        code === 'auth/invalid-email'
-          ? 'Please enter a valid email address.'
-          : 'Could not send reset email. Please check the email address and try again.';
-      setAuthError({ code, message: msg });
-      toast({ title: 'Reset Failed', description: msg, variant: 'destructive' });
-      return false;
-    }
-  }, [auth, toast]);
+    },
+    [auth, toast]
+  );
 
   const signInWithGoogle = useCallback(async (): Promise<boolean> => {
     const provider = new GoogleAuthProvider();
@@ -434,43 +362,51 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     try {
       const result = await signInWithPopup(auth, provider);
-      
-      if (db) {
-          const docRef = doc(db, 'candidates', result.user.uid);
-          const docSnap = await getDoc(docRef);
-          if (!docSnap.exists()) {
-              const role = result.user.email === 'admin@jobconnect.pro' ? 'admin' : 'candidate';
-              await setDoc(docRef, {
-                  uid: result.user.uid,
-                  role: role,
-                  name: result.user.displayName,
-                  email: result.user.email,
-                  candidateId: 'JC-G' + Math.random().toString(36).substr(2, 3).toUpperCase(),
-                  kycStatus: 'Not Started',
-                  walletBalance: 0,
-                  trainingProgress: 0,
-                  createdAt: new Date().toISOString()
-              });
-          }
+      if (db && result.user) {
+        const docRef = doc(db, 'candidates', result.user.uid);
+        const docSnap = await getDoc(docRef);
+        if (!docSnap.exists()) {
+          const role: PlatformRole = resolveAuthoritativeRole({ email: result.user.email });
+          const displayName = result.user.displayName || result.user.email?.split('@')[0] || 'User';
+          const cleanCandId = buildCleanAgentId();
+          await setDoc(docRef, {
+            uid: result.user.uid,
+            role,
+            name: displayName,
+            email: result.user.email || '',
+            candidateId: cleanCandId,
+            kycStatus: 'Not Started',
+            walletBalance: 0,
+            totalEarnings: 0,
+            trainingProgress: 0,
+            createdAt: new Date().toISOString(),
+          });
+          await reserveUniqueReferId(db, {
+            uid: result.user.uid,
+            displayName,
+            email: result.user.email,
+            candidateId: cleanCandId,
+          }).catch(() => {});
+        }
       }
 
-      toast({ title: 'Google Identity Verified', description: `Connected as ${result.user.displayName}` });
+      toast({ title: 'Signed In with Google', description: `Welcome, ${result.user.displayName || 'User'}` });
       return true;
     } catch (error: any) {
       const code = error?.code as string | undefined;
       if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-        console.warn('Google sign-in popup dismissed by user:', code);
         return false;
       }
       if (code === 'auth/unauthorized-domain') {
-        console.warn('Google sign-in unauthorized domain:', code);
         const currentDomain = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
         setDomainError(currentDomain);
-        toast({ title: "Domain Authorization Required", description: "Use email login or guest mode below.", variant: "destructive" });
+        const msg =
+          'इस डिफ़ॉल्ट डोमेन पर Google पॉपअप की जगह ऊपर दिया गया Email और Password साइन-अप / लॉगिन इस्तेमाल करें (बिना डोमेन सेटअप के तुरंत चलता है)।';
+        setAuthError({ code, message: msg });
+        toast({ title: 'Email & Password Login Use Karein', description: msg, variant: 'destructive' });
       } else {
-        console.error('Google sign-in error:', error);
-        setAuthError({ code, message: 'Could not complete Google sign-in. Please try again.' });
-        toast({ title: "Auth Protocol Error", description: "Could not authorize Google signal.", variant: "destructive" });
+        setAuthError({ code, message: 'Google sign-in failed. Please use Email & Password sign-in above.' });
+        toast({ title: 'Google Sign-In Failed', description: 'Please use Email & Password above.', variant: 'destructive' });
       }
       return false;
     }
@@ -479,7 +415,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const logout = useCallback(async () => {
     try {
       if (typeof window !== 'undefined') {
-        sessionStorage.removeItem(GUEST_SESSION_KEY);
         sessionStorage.removeItem(SETTINGS_UNLOCKED_KEY);
       }
       if (auth.currentUser) {
@@ -490,36 +425,58 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       router.push('/login');
     } catch (error) {
       console.error('Logout error:', error);
-      toast({ title: 'Node Disconnect Failed', variant: 'destructive' });
+      toast({ title: 'Logout Failed', variant: 'destructive' });
     }
   }, [auth, router, toast]);
-  
-  const updateCurrentUser = useCallback((updatedData: Partial<any>, showToast: boolean = true) => {
-    if (!currentUser?.uid) return;
-    
-    if (updatedData.password && auth.currentUser) {
-      updatePassword(auth.currentUser, updatedData.password).catch((error) => {
-        console.error('Error updating password:', error);
-        toast({ title: 'Password Update Failed', description: error.message || 'Could not update password.', variant: 'destructive' });
-      });
-    }
 
-    const { password, ...rest } = updatedData;
-    const finalUser = { ...currentUser, ...rest };
-    setCurrentUser(finalUser);
-    
-    if (db && auth.currentUser) {
+  const updateCurrentUser = useCallback(
+    (updatedData: Partial<any>, showToast: boolean = true) => {
+      if (!currentUser?.uid) return;
+
+      if (updatedData.password && auth.currentUser) {
+        updatePassword(auth.currentUser, updatedData.password).catch((error) => {
+          console.error('Error updating password:', error);
+          toast({
+            title: 'Password Update Failed',
+            description: error.message || 'Could not update password.',
+            variant: 'destructive',
+          });
+        });
+      }
+
+      // Never allow client-side role self-escalation
+      const { password, role: _ignoredRole, ...rest } = updatedData;
+      const finalUser = { ...currentUser, ...rest };
+      setCurrentUser(finalUser);
+
+      if (db && auth.currentUser) {
         setDoc(doc(db, 'candidates', currentUser.uid), { ...rest }, { merge: true }).catch((error) => {
           console.error('Error updating candidate profile:', error);
           toast({ title: 'Sync Error', description: 'Could not save user data.', variant: 'destructive' });
         });
-    }
-    
-    if (showToast) toast({ title: 'Node Data Synchronized' });
-  }, [currentUser, auth, db, toast]);
+      }
+
+      if (showToast) toast({ title: 'Profile Updated' });
+    },
+    [currentUser, auth, db, toast]
+  );
 
   return (
-    <AuthContext.Provider value={{ currentUser, loading, login, signup, signInWithGoogle, continueAsGuest, resetPassword, logout, updateCurrentUser, domainError, authError, clearAuthError }}>
+    <AuthContext.Provider
+      value={{
+        currentUser,
+        loading,
+        login,
+        signup,
+        signInWithGoogle,
+        resetPassword,
+        logout,
+        updateCurrentUser,
+        domainError,
+        authError,
+        clearAuthError,
+      }}
+    >
       {children}
     </AuthContext.Provider>
   );

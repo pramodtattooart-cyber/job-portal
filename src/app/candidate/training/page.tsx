@@ -1,217 +1,765 @@
-
 'use client';
 
-import { useState, useEffect } from 'react';
-import { Card, CardContent, CardHeader, CardTitle, CardDescription, CardFooter } from '@/components/ui/card';
+import { useState, useMemo, useRef, useEffect, useCallback } from 'react';
+import { useFirestore, useUser, useDoc, useCollection } from '@/firebase';
+import { collection, doc, setDoc } from 'firebase/firestore';
+import { useVendorAuth } from '@/hooks/useVendorAuth';
+import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
-import { Progress } from '@/components/ui/progress';
 import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
-import { Textarea } from '@/components/ui/textarea';
-import { 
-  PlayCircle, 
-  CheckCircle2, 
-  Lock, 
-  Clock, 
-  ChevronRight, 
-  Video, 
-  Award,
-  Send,
+import {
   Play,
+  RotateCcw,
+  CheckCircle2,
+  GraduationCap,
+  FileText,
+  Clock,
+  Eye,
+  Search,
+  Sparkles,
+  Award,
   MonitorPlay,
-  Calendar,
-  Zap,
-  Activity,
-  Crown,
-  Loader2
+  Loader2,
+  BookmarkCheck,
+  ShieldCheck,
 } from 'lucide-react';
-import { useToast } from '@/hooks/use-toast';
-import Image from 'next/image';
-import { useUser, useFirestore, useDoc, useCollection } from '@/firebase';
-import { doc, updateDoc, collection } from 'firebase/firestore';
 import { cn } from '@/lib/utils';
-import Link from 'next/link';
+import { useToast } from '@/hooks/use-toast';
+import {
+  extractYouTubeId,
+  formatRoleBadges,
+  formatSeconds,
+  getCourseThumbnail,
+  isCourseVisibleToRole,
+  normalizeRoleForTraining,
+  type TrainingCourseItem,
+  type TrainingUserSummary,
+  type TrainingVideoProgressItem,
+} from '@/lib/training-utils';
 
-export default function TrainingPage() {
-  const { user } = useUser();
+export default function TrainingCenterPage() {
+  const { user, loading: authLoading } = useUser();
+  const { currentUser } = useVendorAuth();
   const db = useFirestore();
   const { toast } = useToast();
-  
-  const { data: profile, loading: profileLoading } = useDoc<any>(db && user ? doc(db, 'candidates', user.uid) : null);
-  const { data: courses } = useCollection<any>(db && user ? collection(db, 'training_courses') : null);
-  
-  const [activeCourse, setActiveCourse] = useState<any>(null);
-  const [isClient, setIsClient] = useState(false);
 
-  useEffect(() => { setIsClient(true); }, []);
+  const [selectedCourseId, setSelectedCourseId] = useState<string | null>(null);
+  const [searchTerm, setSearchTerm] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState('All');
+  const [replayNonce, setReplayNonce] = useState(0);
+  const [forceStartFromZero, setForceStartFromZero] = useState(false);
+  const [savingProgress, setSavingProgress] = useState(false);
 
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const lastSavedTimeRef = useRef<number>(0);
+
+  const profileRef = useMemo(() => (db && user ? doc(db, 'candidates', user.uid) : null), [db, user]);
+  const { data: profile } = useDoc<any>(profileRef);
+
+  const coursesQuery = useMemo(() => (db ? collection(db, 'training_courses') : null), [db]);
+  const { data: rawCourses, loading: coursesLoading } = useCollection<TrainingCourseItem>(coursesQuery);
+
+  const progressSummaryRef = useMemo(
+    () => (db && user ? doc(db, 'training_progress', user.uid) : null),
+    [db, user]
+  );
+  const { data: progressSummary } = useDoc<TrainingUserSummary>(progressSummaryRef);
+
+  const videoProgressQuery = useMemo(
+    () => (db && user ? collection(db, 'training_progress', user.uid, 'videos') : null),
+    [db, user]
+  );
+  const { data: videoProgressList } = useCollection<TrainingVideoProgressItem>(videoProgressQuery);
+
+  const userTrainingRole = useMemo(
+    () => normalizeRoleForTraining(currentUser?.role || profile?.role),
+    [currentUser?.role, profile?.role]
+  );
+
+  // Filter only active courses assigned to this user's role — videos NEVER disappear after completion
+  const assignedCourses = useMemo(() => {
+    const list = (rawCourses || []).filter((c) => isCourseVisibleToRole(c, userTrainingRole));
+    return [...list].sort((a, b) =>
+      String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || ''))
+    );
+  }, [rawCourses, userTrainingRole]);
+
+  const categories = useMemo(() => {
+    const set = new Set<string>(['All']);
+    assignedCourses.forEach((c) => {
+      if (c.category) set.add(c.category);
+    });
+    return Array.from(set);
+  }, [assignedCourses]);
+
+  const filteredCourses = useMemo(() => {
+    const q = searchTerm.trim().toLowerCase();
+    return assignedCourses.filter((c) => {
+      const catOk = categoryFilter === 'All' || (c.category || 'General') === categoryFilter;
+      const searchOk =
+        !q ||
+        [c.title, c.description, c.category]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase()
+          .includes(q);
+      return catOk && searchOk;
+    });
+  }, [assignedCourses, categoryFilter, searchTerm]);
+
+  const progressMap = useMemo(() => {
+    const map: Record<string, TrainingVideoProgressItem> = {};
+    (videoProgressList || []).forEach((item) => {
+      const key = item.videoId || item.id;
+      map[key] = item;
+    });
+    return map;
+  }, [videoProgressList]);
+
+  // Select first available course automatically
   useEffect(() => {
-    if (courses?.length && !activeCourse) {
-        setActiveCourse(courses[0]);
+    if (!selectedCourseId && assignedCourses.length > 0) {
+      setSelectedCourseId(assignedCourses[0].id);
+    } else if (selectedCourseId && !assignedCourses.some((c) => c.id === selectedCourseId) && assignedCourses.length > 0) {
+      setSelectedCourseId(assignedCourses[0].id);
     }
-  }, [courses, activeCourse]);
+  }, [assignedCourses, selectedCourseId]);
 
-  if (!isClient || profileLoading) return <div className="flex items-center justify-center h-96"><Loader2 className="animate-spin text-blue-600 h-10 w-10" /></div>;
+  const activeCourse = useMemo(
+    () => assignedCourses.find((c) => c.id === selectedCourseId) || assignedCourses[0] || null,
+    [assignedCourses, selectedCourseId]
+  );
 
-  const isSubscribed = profile?.subscription?.status === 'Active';
+  const activeProgress = activeCourse ? progressMap[activeCourse.id] : undefined;
 
-  if (!isSubscribed) {
-      return (
-          <div className="min-h-[80vh] flex items-center justify-center p-6">
-            <Card className="max-w-2xl w-full border-none shadow-3xl rounded-[64px] p-20 text-center space-y-12 bg-white overflow-hidden relative group">
-                <div className="absolute top-0 right-0 p-12 opacity-5"><Crown className="h-64 w-64 rotate-12" /></div>
-                <div className="h-32 w-32 bg-[#0a0f1e] rounded-[48px] flex items-center justify-center mx-auto text-white shadow-3xl rotate-12 relative z-10 group-hover:rotate-0 transition-transform duration-700">
-                    <Lock className="h-16 w-16" />
-                </div>
-                <div className="space-y-6 relative z-10">
-                    <h2 className="text-5xl font-black text-slate-900 uppercase tracking-tighter leading-none">Curriculum Node <br/> Access Denied</h2>
-                    <p className="text-slate-500 font-medium text-xl max-w-md mx-auto">
-                        Premium training modules are restricted to active subscribers. Unlock elite modules to scale your earning potential.
-                    </p>
-                </div>
-                <div className="p-10 bg-indigo-50 rounded-[40px] border-4 border-white shadow-inner flex flex-col items-center gap-6 relative z-10">
-                    <Zap className="h-12 w-12 text-indigo-600 animate-pulse" />
-                    <p className="text-xs font-black text-indigo-900 uppercase tracking-widest leading-tight text-center">Elite training increases <br/> <span className="text-indigo-600">Success Rate by 400%</span></p>
-                    <Button asChild className="w-full h-20 bg-indigo-600 hover:bg-indigo-700 text-white font-black uppercase tracking-[0.3em] rounded-3xl shadow-2xl shadow-indigo-600/30 text-lg">
-                        <Link href="/candidate/pricing">Unlock Full Matrix <ChevronRight className="ml-2 h-6 w-6" /></Link>
-                    </Button>
-                </div>
-            </Card>
-          </div>
+  const completedAssignedIds = useMemo(() => {
+    const fromSub = assignedCourses
+      .filter((c) => Boolean(progressMap[c.id]?.completed))
+      .map((c) => c.id);
+    const fromSummary = Array.isArray(progressSummary?.completedVideoIds)
+      ? progressSummary!.completedVideoIds.filter((id) => assignedCourses.some((c) => c.id === id))
+      : [];
+    return Array.from(new Set([...fromSub, ...fromSummary]));
+  }, [assignedCourses, progressMap, progressSummary]);
+
+  const totalAssigned = assignedCourses.length;
+  const completedCount = completedAssignedIds.length;
+  const completionPercent =
+    totalAssigned > 0 ? Math.min(100, Math.round((completedCount / totalAssigned) * 100)) : 0;
+
+  // Separate persistent completion status — NEVER resets when replaying videos!
+  const isOverallTrainingCompleted = Boolean(
+    progressSummary?.trainingCompleted ||
+      profile?.trainingCompleted ||
+      (totalAssigned > 0 && completedCount >= totalAssigned)
+  );
+
+  const totalWatchSessions = useMemo(() => {
+    return Object.values(progressMap).reduce((sum, item) => sum + (Number(item.watchCount) || 0), 0);
+  }, [progressMap]);
+
+  /**
+   * Persist per-video & summary progress to Firestore.
+   * CRITICAL: `completed` can only transition false -> true and NEVER resets back to false on replay.
+   */
+  const persistVideoProgress = useCallback(
+    async (
+      course: TrainingCourseItem,
+      opts: {
+        watchedSeconds?: number;
+        durationSeconds?: number;
+        markCompleted?: boolean;
+        incrementWatchCount?: boolean;
+      }
+    ) => {
+      if (!db || !user) return;
+      const existing = progressMap[course.id];
+      const nowIso = new Date().toISOString();
+
+      const nextCompleted = Boolean(existing?.completed || opts.markCompleted);
+      const nextCompletedAt =
+        existing?.completedAt || (nextCompleted ? nowIso : undefined);
+      const nextWatchCount =
+        (Number(existing?.watchCount) || 0) + (opts.incrementWatchCount ? 1 : 0);
+      const nextWatchedSeconds =
+        typeof opts.watchedSeconds === 'number'
+          ? Math.max(0, Math.floor(opts.watchedSeconds))
+          : Number(existing?.watchedSeconds) || 0;
+      const nextDurationSeconds =
+        typeof opts.durationSeconds === 'number' && opts.durationSeconds > 0
+          ? Math.floor(opts.durationSeconds)
+          : Number(existing?.durationSeconds) || 0;
+
+      const videoDocPayload: Record<string, any> = {
+        videoId: course.id,
+        videoTitle: course.title,
+        completed: nextCompleted,
+        watchedSeconds: nextWatchedSeconds,
+        durationSeconds: nextDurationSeconds,
+        watchCount: Math.max(nextWatchCount, nextCompleted || nextWatchedSeconds > 0 ? 1 : 0),
+        lastWatchedAt: nowIso,
+        updatedAt: nowIso,
+      };
+      if (nextCompletedAt) {
+        videoDocPayload.completedAt = nextCompletedAt;
+      }
+
+      const nextCompletedIds = nextCompleted
+        ? Array.from(new Set([...completedAssignedIds, course.id]))
+        : completedAssignedIds;
+      const nextOverallDone = Boolean(
+        isOverallTrainingCompleted ||
+          (totalAssigned > 0 && nextCompletedIds.length >= totalAssigned)
       );
-  }
+      const nextProgressPct =
+        totalAssigned > 0
+          ? Math.min(100, Math.round((nextCompletedIds.length / totalAssigned) * 100))
+          : nextOverallDone
+          ? 100
+          : 0;
 
-  const completedModules = profile?.completedModules || [];
-  const currentProgress = courses?.length ? (completedModules.length / courses.length) * 100 : 0;
+      const summaryPayload: Record<string, any> = {
+        uid: user.uid,
+        userName: profile?.name || currentUser?.ownerName || user.displayName || 'Verified Member',
+        userEmail: user.email || profile?.email || '',
+        userRole: userTrainingRole,
+        completedVideoIds: nextCompletedIds,
+        completedCount: nextCompletedIds.length,
+        totalAssignedCount: totalAssigned,
+        totalWatchSessions:
+          totalWatchSessions + (opts.incrementWatchCount ? 1 : 0),
+        trainingCompleted: nextOverallDone,
+        lastWatchedVideoId: course.id,
+        lastWatchedVideoTitle: course.title,
+        lastWatchedAt: nowIso,
+        updatedAt: nowIso,
+      };
+      if (progressSummary?.completedAt || nextOverallDone) {
+        summaryPayload.completedAt = progressSummary?.completedAt || nowIso;
+      }
 
-  const handleMarkAsComplete = async () => {
-    if (!user || !db || !activeCourse) return;
-    if (completedModules.includes(activeCourse.id)) return;
+      try {
+        await setDoc(doc(db, 'training_progress', user.uid, 'videos', course.id), videoDocPayload, {
+          merge: true,
+        });
+        await setDoc(doc(db, 'training_progress', user.uid), summaryPayload, { merge: true });
+        await setDoc(
+          doc(db, 'candidates', user.uid),
+          {
+            trainingProgress: Math.max(Number(profile?.trainingProgress) || 0, nextProgressPct),
+            trainingCompleted: nextOverallDone,
+            updatedAt: nowIso,
+          },
+          { merge: true }
+        );
+      } catch (err) {
+        console.error('Failed to save training progress:', err);
+      }
+    },
+    [
+      db,
+      user,
+      progressMap,
+      completedAssignedIds,
+      isOverallTrainingCompleted,
+      totalAssigned,
+      totalWatchSessions,
+      profile,
+      currentUser,
+      userTrainingRole,
+      progressSummary,
+    ]
+  );
 
-    const newCompleted = [...completedModules, activeCourse.id];
-    updateDoc(doc(db, 'candidates', user.uid), {
-      completedModules: newCompleted,
-      trainingProgress: Math.round((newCompleted.length / courses.length) * 100)
-    }).then(() => {
-      toast({ title: "Node Synchronized!", description: "Module progress recorded in career ledger." });
-    }).catch((err) => {
-      console.error('Error marking training module complete:', err);
-      toast({ title: "Sync Failed", description: "Could not save training progress.", variant: "destructive" });
+  const handleSelectCourse = (course: TrainingCourseItem, replayFromZero = false) => {
+    setSelectedCourseId(course.id);
+    setForceStartFromZero(replayFromZero);
+    setReplayNonce((n) => n + 1);
+    lastSavedTimeRef.current = 0;
+
+    if (replayFromZero) {
+      persistVideoProgress(course, {
+        watchedSeconds: 0,
+        incrementWatchCount: true,
+      });
+      toast({
+        title: 'Replaying from Start (0:00)',
+        description: `आप "${course.title}" फिर से देख रहे हैं। आपका Training Completion Status सुरक्षित है।`,
+      });
+    } else {
+      persistVideoProgress(course, {
+        incrementWatchCount: true,
+      });
+    }
+
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
+
+  const handleReplayActiveFromStart = () => {
+    if (!activeCourse) return;
+    setForceStartFromZero(true);
+    setReplayNonce((n) => n + 1);
+    if (videoRef.current) {
+      videoRef.current.currentTime = 0;
+      videoRef.current.play().catch(() => {});
+    }
+    persistVideoProgress(activeCourse, {
+      watchedSeconds: 0,
+      incrementWatchCount: true,
+    });
+    toast({
+      title: 'Replay Started (0:00)',
+      description: 'वीडियो शुरुआत से शुरू हो गया है — आपका Completed स्टेटस नहीं बदलेगा।',
     });
   };
 
-  return (
-    <div className="space-y-12 pb-20 max-w-7xl mx-auto">
-      <header className="flex flex-col md:flex-row md:items-end justify-between gap-8">
-        <div className="space-y-3">
-           <div className="flex items-center gap-3 mb-2">
-              <Badge className="bg-emerald-600 text-white border-none px-4 py-1.5 rounded-full font-black text-[10px] uppercase tracking-[0.3em] shadow-xl shadow-emerald-600/20">Active Access Node</Badge>
-              <Badge className="bg-indigo-600 text-white border-none px-4 py-1.5 rounded-full font-black text-[10px] uppercase tracking-[0.3em]">Elite Tier</Badge>
-           </div>
-           <h2 className="text-6xl font-black text-slate-900 tracking-tighter uppercase leading-[0.85]">LMS <br/> Mastery Node.</h2>
+  const handleMarkActiveCompleted = async () => {
+    if (!activeCourse) return;
+    setSavingProgress(true);
+    await persistVideoProgress(activeCourse, {
+      markCompleted: true,
+      watchedSeconds: videoRef.current ? videoRef.current.currentTime : activeProgress?.watchedSeconds || 0,
+      durationSeconds: videoRef.current?.duration || activeProgress?.durationSeconds || 0,
+    });
+    setSavingProgress(false);
+    toast({
+      title: 'Video Marked Completed ✓',
+      description: `"${activeCourse.title}" पूरा हो गया है। आप इसे कभी भी दोबारा Replay कर सकते हैं।`,
+    });
+  };
+
+  const handleHtml5LoadedMetadata = () => {
+    if (!videoRef.current || !activeCourse) return;
+    if (forceStartFromZero) {
+      videoRef.current.currentTime = 0;
+      return;
+    }
+    const savedSec = Number(activeProgress?.watchedSeconds) || 0;
+    const duration = videoRef.current.duration || 0;
+    if (savedSec > 2 && (!duration || savedSec < duration - 3)) {
+      videoRef.current.currentTime = savedSec;
+    }
+  };
+
+  const handleHtml5TimeUpdate = () => {
+    if (!videoRef.current || !activeCourse) return;
+    const current = videoRef.current.currentTime;
+    const duration = videoRef.current.duration || 0;
+    if (Math.abs(current - lastSavedTimeRef.current) >= 5) {
+      lastSavedTimeRef.current = current;
+      const reachedEnd = duration > 0 && current / duration >= 0.9;
+      persistVideoProgress(activeCourse, {
+        watchedSeconds: current,
+        durationSeconds: duration,
+        markCompleted: reachedEnd,
+      });
+    }
+  };
+
+  const handleHtml5Ended = () => {
+    if (!activeCourse) return;
+    const duration = videoRef.current?.duration || 0;
+    persistVideoProgress(activeCourse, {
+      watchedSeconds: duration,
+      durationSeconds: duration,
+      markCompleted: true,
+    });
+    toast({
+      title: 'Module Completed! 🎉',
+      description: 'आपका प्रोग्रेस सेव हो गया है। आप कभी भी Replay बटन से दोबारा देख सकते हैं।',
+    });
+  };
+
+  if (authLoading || coursesLoading) {
+    return (
+      <div className="min-h-[60vh] flex flex-col items-center justify-center gap-4">
+        <div className="w-16 h-16 rounded-3xl bg-gradient-to-br from-sky-500 to-indigo-600 flex items-center justify-center shadow-xl border-2 border-white">
+          <Loader2 className="h-8 w-8 animate-spin text-white" />
         </div>
-        
-        <Card className="bg-white p-8 rounded-[48px] shadow-sm border border-slate-100 flex items-center gap-8">
-            <div className="text-right">
-                <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1">Knowledge Integration</p>
-                <p className="text-3xl font-black text-blue-600 leading-none">{Math.round(currentProgress)}%</p>
-            </div>
-            <div className="w-40">
-                <div className="h-3 w-full bg-slate-100 rounded-full overflow-hidden shadow-inner">
-                    <div className="h-full bg-gradient-to-r from-blue-600 to-indigo-600 transition-all duration-1000" style={{ width: `${currentProgress}%` }}></div>
-                </div>
-            </div>
-        </Card>
+        <p className="text-xs font-black uppercase tracking-widest text-sky-800">
+          Loading Training Center...
+        </p>
+      </div>
+    );
+  }
+
+  const activeYoutubeId = activeCourse ? extractYouTubeId(activeCourse.videoUrl) : null;
+  const resumeStartSec =
+    forceStartFromZero ? 0 : Math.floor(Number(activeProgress?.watchedSeconds) || 0);
+
+  return (
+    <div className="space-y-8 pb-20 max-w-7xl mx-auto animate-in fade-in duration-500">
+      {/* Bright Light 3D Header */}
+      <header className="box-3d-sky rounded-[32px] p-6 sm:p-8 lg:p-10 flex flex-col lg:flex-row lg:items-center justify-between gap-6">
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge className="bg-gradient-to-r from-sky-600 to-indigo-600 text-white border-none px-4 py-1 rounded-full font-black text-[10px] uppercase tracking-widest shadow-sm">
+              <GraduationCap className="h-3.5 w-3.5 mr-1.5 inline" /> Training &amp; Replay Center
+            </Badge>
+            <Badge className="bg-white text-sky-800 border-2 border-sky-200 px-3 py-1 rounded-full font-black text-[10px] uppercase">
+              Role: {userTrainingRole.toUpperCase()}
+            </Badge>
+          </div>
+          <h1 className="text-3xl sm:text-4xl lg:text-5xl font-black text-slate-950 tracking-tight uppercase leading-tight">
+            VIDEO <span className="text-sky-700">TRAINING HUB</span>
+          </h1>
+          <p className="text-sm sm:text-base font-bold text-slate-700 max-w-2xl">
+            एडमिन द्वारा जोड़े गए सभी ट्रेनिंग वीडियो यहां हमेशा उपलब्ध रहेंगे — ट्रेनिंग पूरी होने के बाद भी आप इन्हें कभी भी दोबारा (Replay) या जहां से छोड़ा था वहां से (Resume) देख सकते हैं।
+          </p>
+        </div>
+
+        {/* Live Progress Summary Tile */}
+        <div className="grid grid-cols-3 gap-3 shrink-0">
+          <div className="bg-white/95 border-2 border-sky-200 rounded-2xl p-4 text-center shadow-sm min-w-[96px]">
+            <p className="text-[10px] font-black uppercase text-slate-500">Videos</p>
+            <p className="text-2xl sm:text-3xl font-black text-sky-700">{totalAssigned}</p>
+          </div>
+          <div className="bg-white/95 border-2 border-emerald-200 rounded-2xl p-4 text-center shadow-sm min-w-[96px]">
+            <p className="text-[10px] font-black uppercase text-slate-500">Completed</p>
+            <p className="text-2xl sm:text-3xl font-black text-emerald-700">
+              {completedCount}/{totalAssigned}
+            </p>
+          </div>
+          <div className="bg-white/95 border-2 border-violet-200 rounded-2xl p-4 text-center shadow-sm min-w-[96px]">
+            <p className="text-[10px] font-black uppercase text-slate-500">Replays</p>
+            <p className="text-2xl sm:text-3xl font-black text-violet-700">{totalWatchSessions}</p>
+          </div>
+        </div>
       </header>
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-12 items-start">
-        <div className="lg:col-span-8 space-y-10">
-           {activeCourse ? (
-             <Card className="border-none shadow-3xl rounded-[64px] overflow-hidden bg-white">
-                <div className="relative aspect-video bg-black group">
-                   <img 
-                     src={`https://img.youtube.com/vi/${activeCourse.videoUrl?.split('/').pop()}/maxresdefault.jpg`} 
-                     alt="Poster" 
-                     className="w-full h-full object-cover opacity-60 group-hover:opacity-40 transition-all duration-1000"
-                   />
-                   <div className="absolute inset-0 flex items-center justify-center">
-                      <div className="h-28 w-28 bg-white rounded-full flex items-center justify-center text-blue-600 shadow-3xl hover:scale-110 active:scale-95 transition-all cursor-pointer" onClick={() => window.open(activeCourse.videoUrl, '_blank')}>
-                         <Play className="h-12 w-12 fill-blue-600 ml-1" />
-                      </div>
-                   </div>
-                </div>
-                <CardContent className="p-16 space-y-10">
-                   <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-8">
-                      <div className="flex-1 space-y-4">
-                         <Badge className="bg-rose-50 text-rose-600 border-none uppercase text-[9px] font-black px-3 tracking-widest">{activeCourse.category}</Badge>
-                         <h3 className="text-4xl font-black text-slate-900 uppercase tracking-tighter leading-none">{activeCourse.title}</h3>
-                         <p className="text-slate-500 font-medium text-lg leading-relaxed">{activeCourse.description}</p>
-                      </div>
-                      <Button 
-                        onClick={handleMarkAsComplete}
-                        disabled={completedModules.includes(activeCourse.id)}
-                        className={cn(
-                            "h-20 px-12 rounded-[32px] font-black uppercase tracking-[0.2em] transition-all active:scale-95",
-                            completedModules.includes(activeCourse.id) ? "bg-emerald-100 text-emerald-700" : "bg-blue-600 hover:bg-blue-700 text-white shadow-2xl shadow-blue-600/30"
-                        )}
-                      >
-                        {completedModules.includes(activeCourse.id) ? <><CheckCircle2 className="mr-3 h-6 w-6" /> Node Synced</> : "Finalize Module"}
-                      </Button>
-                   </div>
-                </CardContent>
-             </Card>
-           ) : (
-               <div className="p-32 text-center text-slate-300 font-black uppercase tracking-[0.5em]">No Module Selected</div>
-           )}
+      {/* Separate Persistent Training Completed Status Banner (NEVER hides videos!) */}
+      {isOverallTrainingCompleted ? (
+        <div className="box-3d-emerald rounded-[28px] p-5 sm:p-7 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-center gap-4">
+            <div className="w-14 h-14 rounded-2xl bg-emerald-600 text-white border-2 border-white shadow-lg flex items-center justify-center shrink-0">
+              <Award className="h-8 w-8" />
+            </div>
+            <div>
+              <Badge className="bg-emerald-600 text-white border-none text-[10px] font-black uppercase tracking-widest mb-1">
+                TRAINING COMPLETED ✓ PERMANENT BADGE
+              </Badge>
+              <h2 className="text-xl sm:text-2xl font-black text-emerald-950">
+                बधाई हो! आपकी ट्रेनिंग पूरी हो चुकी है — सभी वीडियो Replay के लिए हमेशा उपलब्ध हैं
+              </h2>
+              <p className="text-xs sm:text-sm font-bold text-slate-700 mt-0.5">
+                कोई भी वीडियो दोबारा देखने (Replay) पर आपका Completed स्टेटस कभी Reset नहीं होगा।
+              </p>
+            </div>
+          </div>
+          <div className="bg-white px-5 py-3 rounded-2xl border-2 border-emerald-300 text-center shrink-0 shadow-sm">
+            <p className="text-[10px] font-black uppercase text-emerald-700">Status</p>
+            <p className="text-xl font-black text-emerald-700">100% DONE</p>
+          </div>
         </div>
+      ) : (
+        <div className="box-3d-violet rounded-[28px] p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-center gap-3.5">
+            <div className="w-12 h-12 rounded-2xl bg-violet-600 text-white border-2 border-white shadow-md flex items-center justify-center shrink-0">
+              <Sparkles className="h-6 w-6" />
+            </div>
+            <div>
+              <p className="text-xs font-black uppercase text-violet-800 tracking-wider">
+                Training Progress • {completionPercent}% Complete
+              </p>
+              <p className="text-sm font-bold text-slate-700">
+                सभी ट्रेनिंग वीडियो देखें और &quot;Mark Completed&quot; करें। आपका समय ऑटोमैटिक सेव होता रहता है।
+              </p>
+            </div>
+          </div>
+          <div className="w-full sm:w-56 h-3.5 bg-white rounded-full overflow-hidden border-2 border-violet-200">
+            <div
+              className="h-full bg-gradient-to-r from-sky-500 via-violet-500 to-emerald-500 transition-all duration-500"
+              style={{ width: `${completionPercent}%` }}
+            />
+          </div>
+        </div>
+      )}
 
-        <div className="lg:col-span-4 space-y-8">
-           <Card className="border-none shadow-xl rounded-[48px] overflow-hidden bg-white">
-              <CardHeader className="p-10 pb-6 border-b border-slate-50 bg-slate-50/50">
-                 <CardTitle className="text-sm font-black uppercase tracking-[0.4em] flex items-center gap-4 text-slate-400">
-                    <MonitorPlay className="h-5 w-5 text-blue-600" /> Lesson Roadmap
-                 </CardTitle>
-              </CardHeader>
-              <CardContent className="p-6">
-                 <div className="space-y-4">
-                    {courses?.map((course: any, idx: number) => {
-                       const isDone = completedModules.includes(course.id);
-                       const isActive = activeCourse?.id === course.id;
-                       return (
-                          <button
-                             key={course.id}
-                             onClick={() => setActiveCourse(course)}
-                             className={cn(
-                                "w-full text-left p-6 rounded-[32px] transition-all duration-300 flex items-center justify-between border-4",
-                                isActive 
-                                  ? "bg-[#0a0f1e] text-white border-[#0a0f1e] shadow-2xl scale-[1.02]" 
-                                  : isDone
-                                    ? "bg-emerald-50 border-emerald-50 text-emerald-700"
-                                    : "bg-white border-slate-50 hover:border-indigo-100"
-                             )}
+      {/* Main Inline Video Player + Playlist */}
+      {assignedCourses.length === 0 ? (
+        <Card className="box-3d-global rounded-[32px] p-12 text-center space-y-4">
+          <div className="w-16 h-16 rounded-3xl bg-sky-100 text-sky-600 flex items-center justify-center mx-auto border-2 border-sky-200">
+            <MonitorPlay className="h-8 w-8" />
+          </div>
+          <h2 className="text-2xl font-black text-slate-950 uppercase">No Training Videos Assigned Yet</h2>
+          <p className="text-sm font-bold text-slate-600 max-w-md mx-auto">
+            जैसे ही Admin नए Training Videos अपलोड या Assign करेंगे, वे तुरंत यहां लाइव दिखने लगेंगे।
+          </p>
+        </Card>
+      ) : (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
+          {/* Active Inline Video Player */}
+          <div className="lg:col-span-8 space-y-6">
+            {activeCourse && (
+              <Card className="box-3d-global rounded-[32px] overflow-hidden">
+                {/* Inline Player Surface */}
+                <div className="relative aspect-video bg-sky-100 border-b-2 border-sky-200">
+                  {activeYoutubeId ? (
+                    <iframe
+                      key={`${activeCourse.id}-${replayNonce}`}
+                      src={`https://www.youtube.com/embed/${activeYoutubeId}?start=${resumeStartSec}&rel=0`}
+                      title={activeCourse.title}
+                      className="w-full h-full border-0"
+                      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                      allowFullScreen
+                    />
+                  ) : (
+                    <video
+                      key={`${activeCourse.id}-${replayNonce}`}
+                      ref={videoRef}
+                      src={activeCourse.videoUrl}
+                      poster={getCourseThumbnail(activeCourse) || undefined}
+                      controls
+                      playsInline
+                      onLoadedMetadata={handleHtml5LoadedMetadata}
+                      onTimeUpdate={handleHtml5TimeUpdate}
+                      onPause={handleHtml5TimeUpdate}
+                      onEnded={handleHtml5Ended}
+                      className="w-full h-full object-contain bg-slate-950/90"
+                    />
+                  )}
+                </div>
+
+                {/* Controls & Details */}
+                <CardContent className="p-6 sm:p-8 space-y-6 bg-white">
+                  <div className="flex flex-wrap items-start justify-between gap-4">
+                    <div className="space-y-2 flex-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Badge className="bg-sky-100 text-sky-800 border border-sky-200 font-black uppercase text-[10px]">
+                          {activeCourse.category || 'Training Module'}
+                        </Badge>
+                        {formatRoleBadges(activeCourse.assignedRoles).map((r) => (
+                          <Badge
+                            key={r}
+                            className="bg-violet-100 text-violet-800 border border-violet-200 font-black uppercase text-[10px]"
                           >
-                             <div className="flex items-center gap-5">
-                                <div className={cn(
-                                   "h-12 w-12 rounded-2xl flex items-center justify-center",
-                                   isActive ? "bg-white/10" : isDone ? "bg-emerald-100" : "bg-slate-100"
-                                )}>
-                                   {isDone ? <CheckCircle2 className="h-6 w-6" /> : <PlayCircle className={cn("h-6 w-6", isActive ? "text-white" : "text-slate-300")} />}
-                                </div>
-                                <div>
-                                   <p className={cn("text-[11px] font-black uppercase tracking-widest", isActive ? "text-white" : "text-slate-900")}>{course.title}</p>
-                                   <p className={cn("text-[9px] font-bold uppercase mt-1", isActive ? "text-slate-400" : "text-slate-400")}>{course.category}</p>
-                                </div>
-                             </div>
-                             <ChevronRight className={cn("h-4 w-4 opacity-50", isActive ? "text-white" : "text-slate-300")} />
-                          </button>
-                       );
-                    })}
-                 </div>
-              </CardContent>
-           </Card>
+                            {r}
+                          </Badge>
+                        ))}
+                        {activeProgress?.completed && (
+                          <Badge className="bg-emerald-600 text-white border-none font-black uppercase text-[10px]">
+                            <CheckCircle2 className="h-3 w-3 mr-1 inline" /> Completed
+                          </Badge>
+                        )}
+                      </div>
+                      <h2 className="text-2xl sm:text-3xl font-black text-slate-950 uppercase tracking-tight leading-tight">
+                        {activeCourse.title}
+                      </h2>
+                      <p className="text-sm sm:text-base font-bold text-slate-700 leading-relaxed">
+                        {activeCourse.description || 'इस ट्रेनिंग वीडियो को ध्यान से देखें और सभी निर्देशों का पालन करें।'}
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Watch Stats Strip */}
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 bg-sky-50/80 border-2 border-sky-100 rounded-2xl p-4">
+                    <div className="flex items-center gap-2.5">
+                      <Clock className="h-5 w-5 text-sky-600 shrink-0" />
+                      <div>
+                        <p className="text-[10px] font-black uppercase text-slate-500">Saved Position</p>
+                        <p className="text-sm font-black text-slate-900">
+                          {formatSeconds(activeProgress?.watchedSeconds)}
+                          {activeProgress?.durationSeconds
+                            ? ` / ${formatSeconds(activeProgress.durationSeconds)}`
+                            : ''}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2.5">
+                      <Eye className="h-5 w-5 text-violet-600 shrink-0" />
+                      <div>
+                        <p className="text-[10px] font-black uppercase text-slate-500">Times Watched</p>
+                        <p className="text-sm font-black text-slate-900">
+                          {activeProgress?.watchCount || 0} {activeProgress?.watchCount === 1 ? 'Time' : 'Times'}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2.5 col-span-2 sm:col-span-1">
+                      <ShieldCheck className="h-5 w-5 text-emerald-600 shrink-0" />
+                      <div>
+                        <p className="text-[10px] font-black uppercase text-slate-500">Completion</p>
+                        <p className="text-sm font-black text-emerald-700">
+                          {activeProgress?.completed ? 'Completed (Locked ✓)' : 'In Progress'}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Action Buttons: Replay from Start + Mark Completed + PDF Guide */}
+                  <div className="flex flex-wrap items-center gap-3 pt-1">
+                    <Button
+                      type="button"
+                      onClick={handleReplayActiveFromStart}
+                      className="h-13 px-6 rounded-2xl btn-3d-primary text-white font-black uppercase text-xs tracking-wider"
+                    >
+                      <RotateCcw className="h-4 w-4 mr-2" />
+                      Replay from Start (0:00)
+                    </Button>
+
+                    <Button
+                      type="button"
+                      disabled={savingProgress}
+                      onClick={handleMarkActiveCompleted}
+                      className={cn(
+                        'h-13 px-6 rounded-2xl font-black uppercase text-xs tracking-wider text-white',
+                        activeProgress?.completed ? 'bg-emerald-600 hover:bg-emerald-700' : 'btn-3d-emerald'
+                      )}
+                    >
+                      {savingProgress ? (
+                        <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                      ) : (
+                        <BookmarkCheck className="h-4 w-4 mr-2" />
+                      )}
+                      {activeProgress?.completed ? 'Completed ✓ (Replay Safe)' : 'Mark Video Completed'}
+                    </Button>
+
+                    {activeCourse.pdfUrl && (
+                      <Button
+                        asChild
+                        variant="outline"
+                        className="h-13 px-6 rounded-2xl border-2 border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 font-black uppercase text-xs"
+                      >
+                        <a href={activeCourse.pdfUrl} download>
+                          <FileText className="h-4 w-4 mr-2" /> Download Study PDF
+                        </a>
+                      </Button>
+                    )}
+                  </div>
+                </CardContent>
+              </Card>
+            )}
+          </div>
+
+          {/* Right Sidebar: Search + All Available Videos (Always Replayable) */}
+          <div className="lg:col-span-4 space-y-5">
+            <Card className="box-3d-global rounded-[28px] p-5 space-y-4">
+              <div className="flex items-center justify-between">
+                <h3 className="text-base font-black uppercase text-slate-950">All Training Videos</h3>
+                <Badge className="bg-sky-100 text-sky-800 border-none font-black text-xs">
+                  {filteredCourses.length} Videos
+                </Badge>
+              </div>
+
+              <div className="relative">
+                <Search className="h-4 w-4 text-sky-600 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <Input
+                  value={searchTerm}
+                  onChange={(e) => setSearchTerm(e.target.value)}
+                  placeholder="Search training video..."
+                  className="h-11 pl-10 rounded-xl input-3d-light text-sm font-bold"
+                />
+              </div>
+
+              {categories.length > 1 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {categories.map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => setCategoryFilter(cat)}
+                      className={cn(
+                        'px-3 py-1 rounded-xl text-[11px] font-black uppercase transition border',
+                        categoryFilter === cat
+                          ? 'bg-sky-600 text-white border-sky-600 shadow-sm'
+                          : 'bg-sky-50 text-sky-800 border-sky-200 hover:bg-sky-100'
+                      )}
+                    >
+                      {cat}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div className="space-y-3 max-h-[650px] overflow-y-auto pr-1">
+                {filteredCourses.map((course, idx) => {
+                  const prog = progressMap[course.id];
+                  const isSelected = activeCourse?.id === course.id;
+                  const thumb = getCourseThumbnail(course);
+                  return (
+                    <div
+                      key={course.id}
+                      className={cn(
+                        'rounded-2xl border-2 p-3.5 transition space-y-3',
+                        isSelected
+                          ? 'bg-sky-50 border-sky-500 shadow-md'
+                          : prog?.completed
+                          ? 'bg-emerald-50/60 border-emerald-200 hover:border-emerald-400'
+                          : 'bg-white border-slate-200 hover:border-sky-300'
+                      )}
+                    >
+                      <div className="flex gap-3 items-start">
+                        <div className="relative w-20 h-14 rounded-xl bg-sky-100 border border-sky-200 overflow-hidden shrink-0 flex items-center justify-center">
+                          {thumb ? (
+                            // eslint-disable-next-line @next/next/no-img-element
+                            <img src={thumb} alt={course.title} className="w-full h-full object-cover" />
+                          ) : (
+                            <Play className="h-6 w-6 text-sky-600" />
+                          )}
+                          <span className="absolute bottom-1 right-1 bg-slate-900/80 text-white text-[9px] font-black px-1.5 py-0.5 rounded">
+                            #{idx + 1}
+                          </span>
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            {prog?.completed ? (
+                              <span className="inline-flex items-center gap-1 text-[10px] font-black uppercase text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded-md">
+                                <CheckCircle2 className="h-3 w-3" /> Done
+                              </span>
+                            ) : prog?.watchedSeconds ? (
+                              <span className="inline-flex items-center gap-1 text-[10px] font-black uppercase text-sky-700 bg-sky-100 px-2 py-0.5 rounded-md">
+                                <Clock className="h-3 w-3" /> {formatSeconds(prog.watchedSeconds)}
+                              </span>
+                            ) : (
+                              <span className="text-[10px] font-black uppercase text-orange-700 bg-orange-100 px-2 py-0.5 rounded-md">
+                                New
+                              </span>
+                            )}
+                            {prog?.watchCount ? (
+                              <span className="text-[10px] font-bold text-slate-500">
+                                {prog.watchCount}x watched
+                              </span>
+                            ) : null}
+                          </div>
+                          <p className="text-xs sm:text-sm font-black text-slate-950 uppercase leading-snug mt-1 line-clamp-2">
+                            {course.title}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <Button
+                          type="button"
+                          size="sm"
+                          onClick={() => handleSelectCourse(course, false)}
+                          className="h-9 rounded-xl btn-3d-primary text-white font-black uppercase text-[10px]"
+                        >
+                          <Play className="h-3.5 w-3.5 mr-1" />
+                          {prog?.watchedSeconds && !prog.completed
+                            ? `Resume ${formatSeconds(prog.watchedSeconds)}`
+                            : 'Play'}
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => handleSelectCourse(course, true)}
+                          className="h-9 rounded-xl border-2 border-emerald-300 bg-white hover:bg-emerald-50 text-emerald-800 font-black uppercase text-[10px]"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5 mr-1" />
+                          Replay
+                        </Button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </Card>
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }

@@ -133,30 +133,60 @@
       }
     },
     "TrainingCourse": {
-      "title": "Training Curriculum",
-      "description": "Courses containing multiple video modules.",
-      "type": "object",
-      "properties": {
-        "id": { "type": "string" },
-        "title": { "type": "string" },
-        "description": { "type": "string" },
-        "modules": { "type": "array", "items": { "$ref": "#/backend/entities/TrainingModule" } },
-        "published": { "type": "boolean" }
-      }
-    },
-    "TrainingModule": {
-      "title": "Training Video Module",
+      "title": "Training Video Course",
+      "description": "Role-assigned training videos with Cloud Storage MP4 or YouTube playback, thumbnail, and enable/disable control.",
       "type": "object",
       "properties": {
         "id": { "type": "string" },
         "title": { "type": "string" },
         "description": { "type": "string" },
         "videoUrl": { "type": "string" },
+        "thumbnailUrl": { "type": "string" },
         "pdfUrl": { "type": "string" },
-        "duration": { "type": "string" },
-        "sequence": { "type": "number" },
-        "isMandatory": { "type": "boolean" }
+        "category": { "type": "string" },
+        "type": { "type": "string", "enum": ["Video", "Youtube", "PDF"] },
+        "assignedRoles": { "type": "array", "items": { "type": "string", "enum": ["all", "user", "agent", "vendor"] } },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       }
+    },
+    "TrainingProgress": {
+      "title": "User Training Progress Summary",
+      "description": "Per-user persistent training completion status and watch analytics (never reset on video replay).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "userName": { "type": "string" },
+        "userEmail": { "type": "string" },
+        "userRole": { "type": "string" },
+        "completedVideoIds": { "type": "array", "items": { "type": "string" } },
+        "completedCount": { "type": "number" },
+        "totalAssignedCount": { "type": "number" },
+        "totalWatchSessions": { "type": "number" },
+        "trainingCompleted": { "type": "boolean" },
+        "completedAt": { "type": "string", "format": "date-time" },
+        "lastWatchedVideoId": { "type": "string" },
+        "lastWatchedVideoTitle": { "type": "string" },
+        "lastWatchedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid"]
+    },
+    "TrainingVideoProgress": {
+      "title": "Per-Video Watch & Resume Progress",
+      "description": "Tracks saved playback timestamp, watch/replay count, and locked completion flag per video.",
+      "type": "object",
+      "properties": {
+        "videoId": { "type": "string" },
+        "videoTitle": { "type": "string" },
+        "completed": { "type": "boolean" },
+        "completedAt": { "type": "string", "format": "date-time" },
+        "watchedSeconds": { "type": "number" },
+        "durationSeconds": { "type": "number" },
+        "watchCount": { "type": "number" },
+        "lastWatchedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["videoId"]
     },
     "Transaction": {
       "title": "Wallet Ledger Entry",
@@ -171,6 +201,86 @@
         "status": { "type": "string", "enum": ["Pending", "Approved", "Rejected", "Paid"] },
         "createdAt": { "type": "string", "format": "date-time" }
       }
+    },
+    "SiteSupportSettings": {
+      "title": "Admin-Configurable Footer Contact Support Settings",
+      "description": "Publicly readable support phone, support email, and hours edited exclusively by Admins.",
+      "type": "object",
+      "properties": {
+        "supportPhone": { "type": "string", "maxLength": 40 },
+        "supportEmail": { "type": "string", "maxLength": 160 },
+        "supportHours": { "type": "string", "maxLength": 120 },
+        "updatedBy": { "type": "string", "maxLength": 160 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "ReferIdSyncLog": {
+      "title": "Agent Refer ID Synchronization Log",
+      "description": "Audit log of automatic, webhook, and manual Refer ID synchronizations from Dukaango Vendor Profile.",
+      "type": "object",
+      "properties": {
+        "agentUid": { "type": "string", "maxLength": 128 },
+        "agentId": { "type": "string", "maxLength": 64 },
+        "referId": { "type": "string", "maxLength": 64 },
+        "source": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "enum": ["Success", "Pending", "Failed", "Unconfigured"] },
+        "message": { "type": "string", "maxLength": 500 },
+        "syncedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["agentUid", "status", "syncedAt"]
+    },
+    "BusinessDiaryClient": {
+      "title": "Business Diary Client Record",
+      "description": "Agent-isolated business diary client entry with follow-up and verification status.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "fullName": { "type": "string", "maxLength": 160 },
+        "businessName": { "type": "string", "maxLength": 200 },
+        "mobile": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "maxLength": 40 },
+        "clientVerificationStatus": { "type": "string", "enum": ["PENDING", "VERIFIED", "REJECTED"] },
+        "notebookVerificationStatus": { "type": "string", "enum": ["PENDING", "VERIFIED", "REJECTED"] }
+      },
+      "required": ["ownerUid", "fullName", "mobile"]
+    },
+    "HelpRequest": {
+      "title": "Live Help Center Support Ticket",
+      "description": "Real-time support ticket created by an Agent/User and replied to by Admin.",
+      "type": "object",
+      "properties": {
+        "userUid": { "type": "string", "maxLength": 128 },
+        "userName": { "type": "string", "maxLength": 160 },
+        "userEmail": { "type": "string", "maxLength": 160 },
+        "referId": { "type": "string", "maxLength": 64 },
+        "category": { "type": "string", "maxLength": 80 },
+        "subject": { "type": "string", "maxLength": 200 },
+        "message": { "type": "string", "maxLength": 3000 },
+        "status": { "type": "string", "enum": ["New", "In Progress", "Resolved"] },
+        "adminReply": { "type": "string", "maxLength": 3000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userUid", "subject", "message", "status"]
+    },
+    "PaymentGateway": {
+      "title": "Public Live Payment Gateway Config",
+      "description": "Public checkout configuration for active payment gateways (secrets isolated strictly in Admin-only system_config/gateway_secrets).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "name": { "type": "string", "maxLength": 80 },
+        "enabled": { "type": "boolean" },
+        "mode": { "type": "string", "enum": ["live", "test"] },
+        "apiKey": { "type": "string", "maxLength": 200 },
+        "merchantId": { "type": "string", "maxLength": 160 },
+        "upiId": { "type": "string", "maxLength": 160 },
+        "qrUrl": { "type": "string", "maxLength": 600 },
+        "checkoutUrl": { "type": "string", "maxLength": 600 },
+        "instructions": { "type": "string", "maxLength": 500 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "enabled"]
     }
   },
   "auth": {
@@ -179,8 +289,15 @@
   "firestore": {
     "/jobs/{jobId}": { "schema": "#/backend/entities/Job", "description": "Global job postings." },
     "/applications/{appId}": { "schema": "#/backend/entities/Application", "description": "Candidate applications." },
-    "/candidates/{uid}": { "schema": "#/backend/entities/Candidate", "description": "Active worker profiles." },
-    "/training_courses/{courseId}": { "schema": "#/backend/entities/TrainingCourse", "description": "Admin training management." },
-    "/transactions/{txnId}": { "schema": "#/backend/entities/Transaction", "description": "Financial wallet ledger." }
+    "/candidates/{uid}": { "schema": "#/backend/entities/Candidate", "description": "Active worker/agent profiles." },
+    "/training_courses/{courseId}": { "schema": "#/backend/entities/TrainingCourse", "description": "Admin training videos with role assignments." },
+    "/training_progress/{uid}": { "schema": "#/backend/entities/TrainingProgress", "description": "Persistent per-user training completion summary." },
+    "/training_progress/{uid}/videos/{videoId}": { "schema": "#/backend/entities/TrainingVideoProgress", "description": "Per-video resume timestamp and watch count." },
+    "/transactions/{txnId}": { "schema": "#/backend/entities/Transaction", "description": "Financial wallet ledger." },
+    "/site_settings/{docId}": { "schema": "#/backend/entities/SiteSupportSettings", "description": "Admin-configurable live contact support, policies (Terms/Privacy/Returns/FAQ), payment rules, and platform switches." },
+    "/help_requests/{ticketId}": { "schema": "#/backend/entities/HelpRequest", "description": "Real-time user/agent help center support tickets and admin replies." },
+    "/payment_gateways/{gatewayId}": { "schema": "#/backend/entities/PaymentGateway", "description": "Live public payment gateway checkout configs (API secrets stored strictly in system_config/gateway_secrets)." },
+    "/refer_id_sync_logs/{logId}": { "schema": "#/backend/entities/ReferIdSyncLog", "description": "Agent Refer ID sync history and status." },
+    "/notebook_clients/{clientId}": { "schema": "#/backend/entities/BusinessDiaryClient", "description": "Agent-isolated Business Diary client entries." }
   }
 }

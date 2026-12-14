@@ -12,7 +12,7 @@ import { useToast } from '@/hooks/use-toast';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription, CardFooter } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Lock, Settings2, Save, Wifi, Activity, Database, Server, ShieldCheck, Cpu, IndianRupee, History, Diamond, Briefcase, Users, Zap, Search, Percent } from 'lucide-react';
+import { Lock, Settings2, Save, Wifi, Activity, Database, Server, ShieldCheck, Cpu, IndianRupee, History, Diamond, Briefcase, Users, Zap, Percent, Phone, Mail, Clock, Loader2 } from 'lucide-react';
 import { Input } from '@/components/ui/input';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from '@/components/ui/alert-dialog';
 import { useVendorAuth } from '@/hooks/useVendorAuth';
@@ -24,6 +24,9 @@ import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { cn } from '@/lib/utils';
+import { useFirestore, useDoc } from '@/firebase';
+import { doc, setDoc } from 'firebase/firestore';
+import { useMemo } from 'react';
 
 const SETTINGS_KEY = 'jobconnect-platform-settings';
 const AUDIT_LOG_KEY = 'jobconnect-settings-audit-log';
@@ -31,14 +34,48 @@ const SETTINGS_UNLOCKED_KEY = 'dukaango-settings-unlocked';
 
 export default function AdminSettingsPage() {
   const { currentUser, updateCurrentUser, loading: authLoading } = useVendorAuth();
+  const db = useFirestore();
   const { toast } = useToast();
   const router = useRouter();
 
   const [isUnlocked, setIsUnlocked] = useState(false);
   const [passwordAttempt, setPasswordAttempt] = useState('');
   const [isClient, setIsClient] = useState(false);
+  const [savingSupport, setSavingSupport] = useState(false);
+
+  const supportDocRef = useMemo(
+    () => (db ? doc(db, 'site_settings', 'contact_support') : null),
+    [db]
+  );
+  const { data: liveSupportConfig } = useDoc<{
+    supportPhone?: string;
+    supportEmail?: string;
+    supportHours?: string;
+  }>(supportDocRef);
+
+  const [supportForm, setSupportForm] = useState({
+    supportPhone: '',
+    supportEmail: '',
+    supportHours: '',
+  });
+
+  useEffect(() => {
+    if (liveSupportConfig) {
+      setSupportForm({
+        supportPhone: liveSupportConfig.supportPhone || '',
+        supportEmail: liveSupportConfig.supportEmail || '',
+        supportHours: liveSupportConfig.supportHours || '',
+      });
+    }
+  }, [liveSupportConfig]);
   
-  const [settings, setSettings] = useLocalStorage(SETTINGS_KEY, {
+  const platformDocRef = useMemo(
+    () => (db ? doc(db, 'site_settings', 'platform_config') : null),
+    [db]
+  );
+  const { data: livePlatformConfig } = useDoc<any>(platformDocRef);
+
+  const [settings, setSettings] = useState({
     maintenanceMode: false,
     jobPostingsEnabled: true,
     candidateRegistrationEnabled: true,
@@ -47,19 +84,21 @@ export default function AdminSettingsPage() {
     referralSystemEnabled: true,
     commissionRate: 10,
     minPayoutAmount: 500,
-    platformName: 'JobConnect Pro',
-    supportEmail: 'admin@jobconnect.pro',
+    platformName: 'Dukaango JobConnect Pro',
+    supportEmail: '',
     apiNodeStatus: 'Active',
     bridgeSyncEnabled: true,
     jwtExpiry: '24h',
     apiKeyRestriction: true
   });
 
-  const [auditLogs, setAuditLogs] = useLocalStorage<any[]>(AUDIT_LOG_KEY, [
-    { id: 1, action: 'COMMISSION_UPDATE', user: 'Admin_Master', time: new Date(Date.now() - 3600000).toISOString(), status: 'Synced' },
-    { id: 2, action: 'NODE_MAINTENANCE_TOGGLE', user: 'Admin_Master', time: new Date(Date.now() - 86400000).toISOString(), status: 'Success' },
-    { id: 3, action: 'API_KEY_ROTATION', user: 'System_Auto', time: new Date(Date.now() - 172800000).toISOString(), status: 'Verified' }
-  ]);
+  useEffect(() => {
+    if (livePlatformConfig) {
+      setSettings((prev) => ({ ...prev, ...livePlatformConfig }));
+    }
+  }, [livePlatformConfig]);
+
+  const [auditLogs, setAuditLogs] = useLocalStorage<any[]>(AUDIT_LOG_KEY, []);
 
   useEffect(() => {
     setIsClient(true);
@@ -85,20 +124,112 @@ export default function AdminSettingsPage() {
     setSettings((prev: any) => ({ ...prev, [key]: value }));
   };
 
-  const saveSettings = () => {
-    const newLog = {
-      id: Date.now(),
-      action: 'GLOBAL_CONFIG_SYNC',
-      user: 'Admin_Master',
-      time: new Date().toISOString(),
-      status: 'Synced'
-    };
-    setAuditLogs((prev: any) => [newLog, ...prev].slice(0, 10));
-    
-    toast({
-      title: "Signal Synchronized!",
-      description: "Platform parameters updated across all global nodes.",
-    });
+  const handleSaveFooterSupport = async (e?: FormEvent) => {
+    if (e) e.preventDefault();
+    if (!db) return;
+
+    const cleanPhone = supportForm.supportPhone.trim();
+    const cleanEmail = supportForm.supportEmail.trim();
+    const cleanHours = supportForm.supportHours.trim();
+
+    if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      toast({
+        title: 'Invalid Email Format',
+        description: 'Please enter a valid support email address.',
+        variant: 'destructive',
+      });
+      return;
+    }
+
+    setSavingSupport(true);
+    try {
+      await setDoc(
+        doc(db, 'site_settings', 'contact_support'),
+        {
+          supportPhone: cleanPhone,
+          supportEmail: cleanEmail,
+          supportHours: cleanHours,
+          updatedAt: new Date().toISOString(),
+          updatedBy: currentUser?.email || 'Admin',
+        },
+        { merge: true }
+      );
+      setSettings((prev: any) => ({ ...prev, supportEmail: cleanEmail }));
+      setAuditLogs((prev: any) => [
+        {
+          id: Date.now(),
+          action: 'FOOTER_SUPPORT_CONTACT_UPDATE',
+          user: currentUser?.email || 'Admin_Master',
+          time: new Date().toISOString(),
+          status: 'Synced',
+        },
+        ...prev,
+      ].slice(0, 10));
+      toast({
+        title: 'Footer Contact Details Updated!',
+        description: 'Support Phone & Email are now live across the global website footer.',
+      });
+    } catch (err) {
+      console.error('Failed to save footer support contact:', err);
+      toast({
+        title: 'Save Failed',
+        description: 'Could not update Footer Contact details in Firestore.',
+        variant: 'destructive',
+      });
+    } finally {
+      setSavingSupport(false);
+    }
+  };
+
+  const saveSettings = async () => {
+    if (!db) return;
+    const nowIso = new Date().toISOString();
+    try {
+      await setDoc(
+        doc(db, 'site_settings', 'platform_config'),
+        {
+          ...settings,
+          commissionRate: Number(settings.commissionRate) || 10,
+          minPayoutAmount: Number(settings.minPayoutAmount) || 500,
+          updatedAt: nowIso,
+          updatedBy: currentUser?.email || 'Admin',
+        },
+        { merge: true }
+      );
+
+      await setDoc(
+        doc(db, 'site_settings', 'payment_config'),
+        {
+          commissionPercent: Number(settings.commissionRate) || 10,
+          minWithdrawalAmount: Number(settings.minPayoutAmount) || 500,
+          updatedAt: nowIso,
+          updatedBy: currentUser?.email || 'Admin',
+        },
+        { merge: true }
+      );
+
+      if (supportForm.supportPhone || supportForm.supportEmail || supportForm.supportHours) {
+        await handleSaveFooterSupport();
+      } else {
+        setAuditLogs((prev: any) => [
+          {
+            id: Date.now(),
+            action: 'GLOBAL_PLATFORM_CONFIG_LIVE_SYNC',
+            user: currentUser?.email || 'Admin_Master',
+            time: nowIso,
+            status: 'Synced',
+          },
+          ...prev,
+        ].slice(0, 10));
+        toast({
+          title: 'Global Settings Live!',
+          description: 'सभी ग्लोबल सेटिंग्स Firestore पर लाइव सेव हो गई हैं।',
+        });
+      }
+    } catch (err) {
+      console.error('Failed to sync global settings:', err);
+      toast({ title: 'Sync Failed', description: 'Could not write settings to Firestore.', variant: 'destructive' });
+    }
   };
 
   const handleProfileFormSave = (data: ProfileData) => {
@@ -262,26 +393,95 @@ export default function AdminSettingsPage() {
                         <SettingToggle icon={Zap} label="Growth Referral Loop" sub="Refer-and-earn logic sync" checked={settings.referralSystemEnabled} onCheckedChange={() => handleToggle('referralSystemEnabled')} />
                      </CardContent>
                   </Card>
+
+                  {/* Global Footer Contact & Support Desk (Live Firestore site_settings/contact_support) */}
+                  <Card className="border-2 border-sky-200 dark:border-slate-700 shadow-sm rounded-[36px] bg-white dark:bg-slate-900 overflow-hidden">
+                     <CardHeader className="p-6 sm:p-8 border-b border-slate-100 dark:border-slate-800 bg-sky-50/70 dark:bg-slate-800/60">
+                        <CardTitle className="text-xl font-black text-slate-900 dark:text-white uppercase">
+                          Footer Support Phone &amp; Email
+                        </CardTitle>
+                        <CardDescription className="text-xs font-bold text-slate-600 dark:text-slate-300">
+                          Live contact details displayed in the global Footer Contact Support Strip (stored in Firestore).
+                        </CardDescription>
+                     </CardHeader>
+                     <CardContent className="p-6 sm:p-8">
+                        <form onSubmit={handleSaveFooterSupport} className="space-y-5">
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                            <div className="space-y-2">
+                              <Label className="text-[10px] font-black uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
+                                <Phone className="w-3.5 h-3.5 text-emerald-600" /> Support Phone Number
+                              </Label>
+                              <Input
+                                type="tel"
+                                value={supportForm.supportPhone}
+                                onChange={(e) => setSupportForm((p) => ({ ...p, supportPhone: e.target.value }))}
+                                placeholder="+91 XXXXX XXXXX"
+                                className="h-12 rounded-xl font-bold bg-slate-50 dark:bg-slate-800"
+                              />
+                            </div>
+                            <div className="space-y-2">
+                              <Label className="text-[10px] font-black uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
+                                <Mail className="w-3.5 h-3.5 text-sky-600" /> Support Email Address
+                              </Label>
+                              <Input
+                                type="email"
+                                value={supportForm.supportEmail}
+                                onChange={(e) => setSupportForm((p) => ({ ...p, supportEmail: e.target.value }))}
+                                placeholder="support@dukaango.com"
+                                className="h-12 rounded-xl font-bold bg-slate-50 dark:bg-slate-800"
+                              />
+                            </div>
+                          </div>
+                          <div className="space-y-2">
+                            <Label className="text-[10px] font-black uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
+                              <Clock className="w-3.5 h-3.5 text-indigo-600" /> Support Hours (Optional)
+                            </Label>
+                            <Input
+                              type="text"
+                              value={supportForm.supportHours}
+                              onChange={(e) => setSupportForm((p) => ({ ...p, supportHours: e.target.value }))}
+                              placeholder="e.g. Mon–Sat, 9:00 AM – 7:00 PM IST"
+                              className="h-12 rounded-xl font-bold bg-slate-50 dark:bg-slate-800"
+                            />
+                          </div>
+                          <Button
+                            type="submit"
+                            disabled={savingSupport}
+                            className="h-12 px-6 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-black uppercase text-xs tracking-wider shadow-md"
+                          >
+                            {savingSupport ? (
+                              <>
+                                <Loader2 className="w-4 h-4 mr-2 animate-spin" /> Saving to Live Footer...
+                              </>
+                            ) : (
+                              <>
+                                <Save className="w-4 h-4 mr-2" /> Save Footer Contact Details
+                              </>
+                            )}
+                          </Button>
+                        </form>
+                     </CardContent>
+                  </Card>
                </div>
                <div className="lg:col-span-5 space-y-8">
-                  <Card className="border-none shadow-xl rounded-[48px] bg-[#0a0f1e] text-white p-12 relative overflow-hidden group">
-                     <div className="relative z-10 space-y-8">
-                        <div className="bg-indigo-600/20 w-fit p-5 rounded-3xl border border-indigo-500/20 shadow-xl">
-                           <Wifi className="h-8 w-8 text-indigo-400 animate-pulse" />
+                  <Card className="box-3d-orange rounded-[40px] text-slate-900 p-10 relative overflow-hidden group">
+                     <div className="relative z-10 space-y-6">
+                        <div className="bg-gradient-to-br from-orange-500 to-rose-500 w-fit p-4 rounded-3xl border-2 border-white shadow-lg">
+                           <Wifi className="h-8 w-8 text-white animate-pulse" />
                         </div>
-                        <h3 className="text-3xl font-black uppercase tracking-tight leading-none">System <br/> Lockdown.</h3>
-                        <p className="text-slate-400 text-sm font-medium leading-relaxed uppercase tracking-tighter">
-                           Activating Maintenance Mode will sequester all public nodes. Only authorized admin identifiers can access the grid.
+                        <h3 className="text-3xl font-black uppercase tracking-tight leading-none text-orange-950">System <br/> Lockdown</h3>
+                        <p className="text-slate-700 text-sm font-bold leading-relaxed uppercase tracking-tighter">
+                           Activating Maintenance Mode protects public routes while keeping authorized Admin controls active.
                         </p>
-                        <div className="flex items-center justify-between p-6 bg-white/5 rounded-3xl border border-white/10">
+                        <div className="flex items-center justify-between p-5 bg-white/90 rounded-3xl border-2 border-orange-200 shadow-sm">
                            <div className="space-y-1">
-                              <p className="text-xs font-black uppercase">Sequester All Nodes</p>
-                              <p className="text-[9px] font-bold text-slate-500 uppercase">Maintenance Active</p>
+                              <p className="text-xs font-black uppercase text-slate-900">Maintenance Mode</p>
+                              <p className="text-[10px] font-bold text-orange-700 uppercase">Admin-Only Access</p>
                            </div>
                            <Switch checked={settings.maintenanceMode} onCheckedChange={() => handleToggle('maintenanceMode')} />
                         </div>
                      </div>
-                     <div className="absolute -right-20 -bottom-20 h-64 w-64 opacity-5 rotate-12 transition-transform group-hover:scale-110 duration-1000 text-white">
+                     <div className="absolute -right-20 -bottom-20 h-64 w-64 text-orange-500/15 rotate-12 transition-transform group-hover:scale-110 duration-1000">
                         <Diamond className="h-full w-full" />
                      </div>
                   </Card>
@@ -338,12 +538,12 @@ export default function AdminSettingsPage() {
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-10">
                <div className="lg:col-span-8">
                   <Card className="border-none shadow-sm rounded-[48px] bg-white overflow-hidden">
-                     <CardHeader className="p-12 border-b border-slate-50 bg-slate-900 text-white">
+                     <CardHeader className="p-10 border-b-2 border-sky-200 bg-gradient-to-r from-sky-100 via-blue-50 to-indigo-100 text-slate-900">
                         <div className="flex items-center gap-4">
-                           <div className="bg-indigo-600/20 p-3 rounded-2xl border border-indigo-500/30">
-                              <Lock className="h-6 w-6 text-indigo-400" />
+                           <div className="bg-gradient-to-br from-sky-500 to-indigo-600 p-3 rounded-2xl border-2 border-white shadow-md">
+                              <Lock className="h-6 w-6 text-white" />
                            </div>
-                           <CardTitle className="text-2xl font-black uppercase tracking-tight">API Bridge Node</CardTitle>
+                           <CardTitle className="text-2xl font-black uppercase tracking-tight text-slate-900">API Bridge Security</CardTitle>
                         </div>
                      </CardHeader>
                      <CardContent className="p-12 space-y-10">

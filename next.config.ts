@@ -1,12 +1,10 @@
-
-import type {NextConfig} from 'next';
+import type { NextConfig } from 'next';
 
 const isDev = process.env.NODE_ENV === 'development';
 
 const nextConfig: NextConfig = {
-  /* config options here */
   distDir: isDev ? '.next-dev' : '.next',
-  output: 'standalone',
+  productionBrowserSourceMaps: false,
   serverExternalPackages: [
     'firebase-admin',
     'genkit',
@@ -15,13 +13,23 @@ const nextConfig: NextConfig = {
   ],
   experimental: {
     webpackMemoryOptimizations: true,
+    webpackBuildWorker: false,
+    preloadEntriesOnStart: false,
     cpus: 1,
+    staticGenerationMaxConcurrency: 2,
     optimizePackageImports: [
       'lucide-react',
       'recharts',
       'date-fns',
       'lodash',
     ],
+  },
+  webpack: (config, { dev }) => {
+    if (!dev) {
+      // Prevent webpack from writing 450MB+ persistent pack cache into RAM-backed tmpfs
+      config.cache = false;
+    }
+    return config;
   },
   typescript: {
     ignoreBuildErrors: true,

@@ -1,52 +1,69 @@
-
 'use client';
 
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useMemo } from 'react';
+import Link from 'next/link';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
-import { Badge } from '@/components/ui/badge';
-import { 
-  User, 
-  Mail, 
-  Phone, 
-  MapPin, 
-  Briefcase, 
-  GraduationCap, 
-  Calendar, 
-  ShieldCheck, 
+import { Textarea } from '@/components/ui/textarea';
+import {
+  User,
+  Phone,
+  Mail,
+  MapPin,
+  Briefcase,
+  ShieldCheck,
   Camera,
   Save,
   CheckCircle2,
   Loader2,
-  Upload,
-  Sparkles,
-  Zap,
   Globe,
   Award,
-  Star,
-  Diamond
+  Copy,
+  Check,
+  Share2,
+  RefreshCw,
+  Wand2,
+  CreditCard,
+  Calendar,
+  Building2,
+  Lock,
+  ArrowRight,
 } from 'lucide-react';
 import { useToast } from '@/hooks/use-toast';
 import { useUser, useFirestore, useStorage, useDoc } from '@/firebase';
 import { doc, setDoc } from 'firebase/firestore';
 import { uploadMediaFile } from '@/lib/upload-media';
 import { cn } from '@/lib/utils';
-import { Textarea } from '@/components/ui/textarea';
+import { normalizeCustomReferId, reserveUniqueReferId } from '@/lib/id-generator';
+
+function getInitials(name?: string, email?: string): string {
+  const source = (name || email?.split('@')[0] || 'AG').trim();
+  const parts = source.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+  }
+  return source.slice(0, 2).toUpperCase();
+}
 
 export default function CandidateProfilePage() {
   const { user } = useUser();
   const db = useFirestore();
   const storage = useStorage();
   const { toast } = useToast();
-  
-  const { data: profile, loading: profileLoading } = useDoc<any>(db && user ? doc(db, 'candidates', user.uid) : null);
+
+  const profileRef = useMemo(() => (db && user ? doc(db, 'candidates', user.uid) : null), [db, user]);
+  const { data: profile, loading: profileLoading } = useDoc<any>(profileRef);
 
   const [isSaving, setIsSaving] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
+  const [savingReferId, setSavingReferId] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [customReferInput, setCustomReferInput] = useState('');
+  const [referError, setReferError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [isClient, setIsClient] = useState(false);
 
@@ -57,7 +74,7 @@ export default function CandidateProfilePage() {
     dob: '',
     gender: 'male',
     education: 'graduate',
-    passingYear: '',
+    businessName: '',
     experience: 'Fresher',
     skills: '',
     address: '',
@@ -66,7 +83,7 @@ export default function CandidateProfilePage() {
     pincode: '',
     summary: '',
     linkedin: '',
-    portfolio: ''
+    portfolio: '',
   });
 
   useEffect(() => {
@@ -75,29 +92,125 @@ export default function CandidateProfilePage() {
       setFormData({
         name: profile.name || '',
         phone: profile.phone || '',
-        email: profile.email || '',
+        email: profile.email || user?.email || '',
         dob: profile.dob || '',
         gender: profile.gender || 'male',
         education: profile.education || 'graduate',
-        passingYear: profile.passingYear || '',
+        businessName: profile.businessName || '',
         experience: profile.experience || 'Fresher',
         skills: profile.skills || '',
         address: profile.address || '',
         city: profile.city || '',
         state: profile.state || '',
         pincode: profile.pincode || '',
-        summary: profile.summary || 'Aspiring professional ready to contribute to activation drives.',
+        summary: profile.summary || '',
         linkedin: profile.linkedin || '',
-        portfolio: profile.portfolio || ''
+        portfolio: profile.portfolio || '',
       });
     } else if (user) {
-        setFormData(prev => ({
-            ...prev,
-            name: user.displayName || '',
-            email: user.email || '',
-        }));
+      setFormData((prev) => ({
+        ...prev,
+        name: user.displayName || '',
+        email: user.email || '',
+      }));
     }
   }, [profile, user]);
+
+  const activeReferId = useMemo(() => {
+    if (profile?.referralId) return String(profile.referralId).trim().toUpperCase();
+    if (profile?.candidateId) return String(profile.candidateId).trim().toUpperCase();
+    return '';
+  }, [profile]);
+
+  const activeAgentId = useMemo(() => {
+    if (profile?.candidateId) return String(profile.candidateId).trim().toUpperCase();
+    return '';
+  }, [profile]);
+
+  const completionPct = useMemo(() => {
+    const checks = [
+      Boolean(formData.name.trim()),
+      Boolean(formData.phone.trim()),
+      Boolean(formData.email.trim()),
+      Boolean(formData.city.trim()),
+      Boolean(formData.skills.trim()),
+      Boolean(formData.summary.trim()),
+      Boolean(profile?.selfieUrl || user?.photoURL),
+      Boolean(activeReferId),
+    ];
+    const done = checks.filter(Boolean).length;
+    return Math.round((done / checks.length) * 100);
+  }, [formData, profile?.selfieUrl, user?.photoURL, activeReferId]);
+
+  const joinedDateText = useMemo(() => {
+    const raw = profile?.createdAt || user?.metadata?.creationTime;
+    if (!raw) return 'Active Member';
+    const parsed = Date.parse(String(raw));
+    if (!Number.isFinite(parsed)) return 'Active Member';
+    return new Date(parsed).toLocaleDateString('en-IN', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+    });
+  }, [profile?.createdAt, user?.metadata?.creationTime]);
+
+  const handleCopy = (val: string, label: string, key: string) => {
+    if (!val) return;
+    navigator.clipboard.writeText(val);
+    setCopiedKey(key);
+    setTimeout(() => setCopiedKey(null), 1800);
+    toast({
+      title: `${label} Copied!`,
+      description: `${val} कॉपी हो गया है।`,
+    });
+  };
+
+  const handleShareReferId = () => {
+    if (!activeReferId) return;
+    const text = `Use my official Refer ID ${activeReferId} when registering on Dukaango.`;
+    if (typeof navigator !== 'undefined' && navigator.share) {
+      navigator.share({ title: 'My Refer ID', text }).catch(() => handleCopy(activeReferId, 'Refer ID', 'refer'));
+    } else {
+      handleCopy(activeReferId, 'Refer ID', 'refer');
+    }
+  };
+
+  const handleCreateOrUpdateReferId = async (useCustom: boolean) => {
+    if (!db || !user) return;
+    setReferError(null);
+    setSavingReferId(true);
+    try {
+      const displayName = formData.name.trim() || user.displayName || user.email?.split('@')[0] || 'Agent';
+      const res = await reserveUniqueReferId(db, {
+        uid: user.uid,
+        displayName,
+        email: formData.email || user.email,
+        candidateId: activeAgentId || undefined,
+        preferredCode: useCustom ? customReferInput : undefined,
+      });
+
+      if (!res.ok || !res.referId) {
+        setReferError(res.error || 'Refer ID could not be updated.');
+        toast({
+          title: 'ID Not Available',
+          description: res.error || 'कृपया दूसरा Refer ID चुनें।',
+          variant: 'destructive',
+        });
+        return;
+      }
+
+      setCustomReferInput('');
+      toast({
+        title: `Refer ID Saved: ${res.referId}`,
+        description: 'आपका नया यूनिक Refer ID प्रोफाइल और एक्सटर्नल सिंक के लिए लाइव हो गया है।',
+      });
+    } catch (err) {
+      console.error('Update Refer ID error:', err);
+      setReferError('Could not save Refer ID right now. Please try again.');
+    } finally {
+      setSavingReferId(false);
+    }
+  };
 
   const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -109,16 +222,16 @@ export default function CandidateProfilePage() {
         storage,
         `profiles/${user.uid}/avatar.jpg`,
         file,
-        { maxDimension: 500, quality: 0.7 }
+        { maxDimension: 500, quality: 0.78 }
       );
       await setDoc(doc(db, 'candidates', user.uid), { selfieUrl: downloadUrl }, { merge: true });
-      toast({ title: "Avatar Synchronized!", description: "Profile photo saved successfully." });
+      toast({ title: 'Photo Updated!', description: 'आपकी प्रोफाइल फोटो सफलतापूर्वक सेव हो गई है।' });
     } catch (err) {
       console.error('Profile avatar upload error:', err);
       toast({
-        title: "Upload Fault",
-        description: err instanceof Error ? err.message : "Could not upload profile photo.",
-        variant: "destructive",
+        title: 'Upload Failed',
+        description: err instanceof Error ? err.message : 'Could not upload profile photo.',
+        variant: 'destructive',
       });
     } finally {
       setIsUploading(false);
@@ -128,16 +241,50 @@ export default function CandidateProfilePage() {
 
   const handleSaveProfile = async () => {
     if (!user || !db) return;
+    if (!formData.name.trim()) {
+      toast({
+        title: 'Name Required',
+        description: 'कृपया अपना पूरा नाम दर्ज करें।',
+        variant: 'destructive',
+      });
+      return;
+    }
+
     setIsSaving(true);
     try {
-      await setDoc(doc(db, 'candidates', user.uid), {
-        ...formData,
-        updatedAt: new Date().toISOString()
-      }, { merge: true });
-      toast({ title: "Profile Synchronized", description: "Your records have been updated globally." });
+      const nowIso = new Date().toISOString();
+      await setDoc(
+        doc(db, 'candidates', user.uid),
+        {
+          ...formData,
+          name: formData.name.trim(),
+          updatedAt: nowIso,
+        },
+        { merge: true }
+      );
+
+      if (activeReferId) {
+        await setDoc(
+          doc(db, 'referral_codes', activeReferId),
+          {
+            candidateName: formData.name.trim(),
+            updatedAt: nowIso,
+          },
+          { merge: true }
+        ).catch(() => {});
+      }
+
+      toast({
+        title: 'Profile Saved!',
+        description: 'आपकी प्रोफाइल जानकारी सफलतापूर्वक अपडेट हो गई है।',
+      });
     } catch (err) {
       console.error('Error saving candidate profile:', err);
-      toast({ title: "Sync Failed", description: "Could not save profile details.", variant: "destructive" });
+      toast({
+        title: 'Save Failed',
+        description: 'Could not save profile details. Please try again.',
+        variant: 'destructive',
+      });
     } finally {
       setIsSaving(false);
     }
@@ -145,179 +292,539 @@ export default function CandidateProfilePage() {
 
   if (!isClient || profileLoading) {
     return (
-      <div className="flex flex-col items-center justify-center h-[80vh] gap-6">
-        <Loader2 className="h-16 w-16 animate-spin text-indigo-600" />
-        <p className="text-[12px] font-black uppercase tracking-[0.5em] text-slate-400">Synchronizing Hub Nodes...</p>
+      <div className="flex flex-col items-center justify-center h-[70vh] gap-4">
+        <Loader2 className="h-12 w-12 animate-spin text-indigo-600" />
+        <p className="text-sm font-bold text-slate-500">Loading your profile...</p>
       </div>
     );
   }
 
-  return (
-    <div className="space-y-12 pb-20 max-w-7xl mx-auto">
-      <header className="flex flex-col md:flex-row md:items-center justify-between gap-8">
-        <div className="space-y-2">
-           <div className="flex items-center gap-3">
-              <Badge className="bg-indigo-600 text-white border-none px-4 py-1 rounded-full font-black text-[10px] uppercase tracking-[0.3em] shadow-xl shadow-indigo-600/20">Official Portal Identity</Badge>
-              <Badge className="bg-emerald-500 text-white border-none px-4 py-1 rounded-full font-black text-[10px] uppercase tracking-[0.3em]">Cloud Active</Badge>
-           </div>
-           <h2 className="text-6xl font-black text-slate-900 tracking-tighter uppercase leading-[0.85]">Professional <br/> Hub Command.</h2>
-           <p className="text-slate-500 font-medium text-lg">Manage your master identity and career trajectory from this node.</p>
-        </div>
-        <Card className="bg-white p-8 rounded-[48px] shadow-2xl border-none flex items-center gap-8 group hover:scale-105 transition-transform duration-500">
-            <div className="text-right">
-                <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest">KYC Status</p>
-                <p className={cn(
-                    "text-2xl font-black uppercase",
-                    profile?.kycStatus === 'Verified' ? "text-emerald-600" : "text-amber-600"
-                )}>{profile?.kycStatus || 'In Process'}</p>
-            </div>
-            <div className={cn(
-                "h-16 w-16 rounded-[24px] flex items-center justify-center shadow-lg transition-transform group-hover:rotate-12",
-                profile?.kycStatus === 'Verified' ? "bg-emerald-100 text-emerald-700" : "bg-amber-100 text-amber-700"
-            )}>
-                {profile?.kycStatus === 'Verified' ? <CheckCircle2 className="h-8 w-8" /> : <ShieldCheck className="h-8 w-8" />}
-            </div>
-        </Card>
-      </header>
+  const isKycVerified = profile?.kycStatus === 'Verified';
+  const avatarSrc = profile?.selfieUrl || user?.photoURL || '';
+  const initials = getInitials(formData.name, formData.email);
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-12">
-        <div className="lg:col-span-4 space-y-8">
-          <Card className="border-none shadow-3xl rounded-[64px] overflow-hidden bg-white relative">
-            <div className="h-4 bg-indigo-600"></div>
-            <CardContent className="p-16 text-center space-y-10">
-              <div className="relative inline-block group">
-                <Avatar className="h-48 w-48 border-[12px] border-slate-50 shadow-3xl transition-transform group-hover:scale-105 duration-700 bg-slate-100">
-                  <AvatarImage src={profile?.selfieUrl || user?.photoURL || `https://picsum.photos/seed/${user?.uid}/400/400`} />
-                  <AvatarFallback className="text-4xl font-black text-slate-300">U</AvatarFallback>
+  return (
+    <div className="space-y-8 pb-20 max-w-7xl mx-auto">
+      {/* HERO PROFILE BANNER + BIG BOLD REFER ID */}
+      <Card className="box-3d-global rounded-[32px] overflow-hidden bg-white">
+        <div className="h-28 sm:h-36 bg-gradient-to-r from-sky-200 via-blue-100 to-indigo-200 relative border-b-2 border-sky-200/80">
+          <div className="absolute inset-0 bg-[radial-gradient(circle_at_top_right,rgba(99,102,241,0.18),transparent_55%)]" />
+          <div className="absolute top-4 right-5 flex flex-wrap items-center gap-2">
+            <Button
+              asChild
+              variant="outline"
+              className="h-10 px-4 rounded-xl bg-white/95 hover:bg-white border-2 border-sky-200 text-slate-800 font-bold text-xs shadow-sm"
+            >
+              <Link href="/candidate/id-card">
+                <CreditCard className="h-4 w-4 mr-1.5 text-indigo-600" /> Digital ID Card
+              </Link>
+            </Button>
+          </div>
+        </div>
+
+        <CardContent className="px-5 sm:px-8 pb-8 -mt-14 sm:-mt-16 relative z-10 space-y-6">
+          <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6">
+            {/* Avatar + Name + Meta */}
+            <div className="flex flex-col sm:flex-row sm:items-end gap-5">
+              <div className="relative w-fit group">
+                <Avatar className="h-28 w-28 sm:h-32 sm:w-32 border-[6px] border-white shadow-xl bg-gradient-to-br from-sky-500 via-indigo-600 to-violet-600">
+                  {avatarSrc ? <AvatarImage src={avatarSrc} alt={formData.name || 'Profile'} className="object-cover" /> : null}
+                  <AvatarFallback className="bg-gradient-to-br from-sky-500 via-indigo-600 to-violet-600 text-white text-3xl font-black">
+                    {initials}
+                  </AvatarFallback>
                 </Avatar>
-                <button 
+                <button
+                  type="button"
                   onClick={() => fileInputRef.current?.click()}
                   disabled={isUploading}
-                  className="absolute bottom-4 right-4 bg-indigo-600 p-4 rounded-[28px] border-4 border-white text-white shadow-3xl hover:bg-black transition-all active:scale-90 z-10"
+                  aria-label="Upload Profile Photo"
+                  className="absolute bottom-1 right-1 h-10 w-10 bg-indigo-600 hover:bg-indigo-700 rounded-xl border-2 border-white text-white shadow-lg flex items-center justify-center transition-transform active:scale-95"
                 >
-                  {isUploading ? <Loader2 className="h-6 w-6 animate-spin" /> : <Camera className="h-6 w-6" />}
+                  {isUploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Camera className="h-4 w-4" />}
                 </button>
-                <input type="file" ref={fileInputRef} className="hidden" accept="image/*" onChange={handlePhotoUpload} />
-              </div>
-              
-              <div className="space-y-3">
-                <h3 className="text-4xl font-black text-slate-900 uppercase tracking-tighter leading-none">{formData.name || 'Anonymous Node'}</h3>
-                <p className="text-[12px] font-black text-indigo-600 uppercase tracking-[0.5em] pt-2">Node ID: {profile?.candidateId || 'JC-ASSIGNING'}</p>
+                <input
+                  type="file"
+                  ref={fileInputRef}
+                  className="hidden"
+                  accept="image/*"
+                  onChange={handlePhotoUpload}
+                />
               </div>
 
-              <div className="p-8 bg-slate-50 rounded-[40px] border-4 border-white shadow-inner space-y-4">
-                 <div className="flex justify-between items-center text-[10px] font-black uppercase text-slate-400 tracking-widest px-2">
-                    <span>Node Integration</span>
-                    <span className="text-indigo-600">{profile?.trainingProgress || 40}% Complete</span>
-                 </div>
-                 <div className="h-3 w-full bg-white rounded-full overflow-hidden shadow-sm">
-                    <div className="h-full bg-gradient-to-r from-indigo-600 to-blue-500 transition-all duration-1000" style={{ width: `${profile?.trainingProgress || 40}%` }}></div>
-                 </div>
+              <div className="space-y-1.5 pb-1">
+                <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-slate-600">
+                  <span className={cn('font-extrabold', isKycVerified ? 'text-emerald-700' : 'text-amber-700')}>
+                    {isKycVerified ? 'KYC Verified Partner' : `KYC: ${profile?.kycStatus || 'Pending'}`}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>Joined {joinedDateText}</span>
+                  {formData.city ? (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>{formData.city}</span>
+                    </>
+                  ) : null}
+                </div>
+                <h1 className="text-3xl sm:text-4xl font-black text-slate-900 tracking-tight leading-none">
+                  {formData.name || 'Your Partner Profile'}
+                </h1>
+                <p className="text-sm font-semibold text-slate-600">
+                  {formData.email || user?.email || 'Manage your profile, official Agent ID, and Refer ID'}
+                </p>
+              </div>
+            </div>
+
+            {/* Profile Completion Meter */}
+            <div className="w-full lg:w-72 rounded-2xl bg-sky-50/80 border-2 border-sky-200 p-4 space-y-2">
+              <div className="flex items-center justify-between text-xs font-black">
+                <span className="text-slate-700">Profile Completion</span>
+                <span className="text-indigo-700 tabular-nums">{completionPct}%</span>
+              </div>
+              <div className="h-2.5 w-full bg-white rounded-full overflow-hidden border border-sky-200">
+                <div
+                  className="h-full bg-gradient-to-r from-sky-500 via-indigo-600 to-emerald-500 transition-all duration-500"
+                  style={{ width: `${completionPct}%` }}
+                />
+              </div>
+              <p className="text-[11px] font-semibold text-slate-600">
+                {completionPct === 100
+                  ? 'आपका प्रोफाइल 100% पूरा और तैयार है।'
+                  : 'बेहतर वेरिफिकेशन के लिए सभी जरूरी जानकारी भरें।'}
+              </p>
+            </div>
+          </div>
+
+          {/* BIG & BOLD OFFICIAL REFER ID + AGENT ID SHOWCASE */}
+          <div className="rounded-3xl bg-gradient-to-r from-sky-50 via-indigo-50/90 to-emerald-50 border-2 border-indigo-300 p-5 sm:p-7 shadow-md flex flex-col lg:flex-row lg:items-center justify-between gap-6">
+            <div className="space-y-2 min-w-0">
+              <p className="text-xs font-black uppercase tracking-[0.2em] text-indigo-700">
+                Official Refer ID (रेफर आईडी)
+              </p>
+              {activeReferId ? (
+                <p className="text-3xl sm:text-4xl lg:text-5xl font-mono font-black tracking-[0.14em] text-slate-950 break-all select-all tabular-nums leading-tight">
+                  {activeReferId}
+                </p>
+              ) : (
+                <p className="text-xl font-black text-amber-700">
+                  No Refer ID yet — click &ldquo;Create Clean ID&rdquo; below
+                </p>
+              )}
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs sm:text-sm font-bold text-slate-700 pt-1">
+                <span>
+                  Agent ID:{' '}
+                  <strong className="font-mono text-indigo-800 tabular-nums">
+                    {activeAgentId || 'Auto-creating'}
+                  </strong>
+                </span>
+                {activeAgentId && (
+                  <button
+                    type="button"
+                    onClick={() => handleCopy(activeAgentId, 'Agent ID', 'agent')}
+                    className="text-indigo-700 hover:text-indigo-900 underline font-extrabold"
+                  >
+                    {copiedKey === 'agent' ? 'Copied' : 'Copy Agent ID'}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap sm:flex-nowrap items-center gap-3 shrink-0">
+              <Button
+                type="button"
+                disabled={!activeReferId}
+                onClick={() => handleCopy(activeReferId, 'Refer ID', 'refer')}
+                className="h-13 px-6 rounded-2xl bg-gradient-to-r from-indigo-600 via-blue-600 to-sky-600 hover:from-indigo-700 hover:to-sky-700 text-white font-black text-sm shadow-lg whitespace-nowrap"
+              >
+                {copiedKey === 'refer' ? (
+                  <>
+                    <Check className="h-5 w-5 mr-2" /> Copied!
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-5 w-5 mr-2" /> Copy Refer ID
+                  </>
+                )}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={!activeReferId}
+                onClick={handleShareReferId}
+                className="h-13 px-5 rounded-2xl bg-white hover:bg-sky-50 border-2 border-indigo-200 text-indigo-800 font-black text-sm whitespace-nowrap"
+              >
+                <Share2 className="h-4 w-4 mr-2" /> Share ID
+              </Button>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* MAIN TWO-COLUMN LAYOUT */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+        {/* LEFT COLUMN: ID CREATOR + ACCOUNT SUMMARY */}
+        <div className="lg:col-span-4 space-y-6">
+          {/* Clean Refer ID Creator / Customizer */}
+          <Card className="box-3d-sky rounded-[28px] overflow-hidden">
+            <CardHeader className="p-6 pb-3">
+              <div className="flex items-center gap-3">
+                <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-sky-500 to-indigo-600 text-white flex items-center justify-center shadow-md shrink-0">
+                  <Wand2 className="h-5 w-5" />
+                </div>
+                <div>
+                  <CardTitle className="text-lg font-black text-slate-900">Create / Customize ID</CardTitle>
+                  <CardDescription className="text-xs font-semibold text-slate-600">
+                    साफ और यूनिक Refer ID बनाएं (100% Unique)
+                  </CardDescription>
+                </div>
+              </div>
+            </CardHeader>
+            <CardContent className="p-6 pt-3 space-y-4">
+              <div className="space-y-2">
+                <Label className="text-xs font-black text-slate-700">Custom Refer ID (अपनी पसंद का कोड)</Label>
+                <div className="flex gap-2">
+                  <Input
+                    value={customReferInput}
+                    onChange={(e) => {
+                      setReferError(null);
+                      setCustomReferInput(normalizeCustomReferId(e.target.value));
+                    }}
+                    placeholder="e.g. DG-RAHUL-2026"
+                    className="h-12 bg-white border-2 border-sky-200 rounded-xl font-mono font-black text-sm uppercase tracking-wider"
+                  />
+                  <Button
+                    type="button"
+                    disabled={savingReferId || !customReferInput.trim()}
+                    onClick={() => handleCreateOrUpdateReferId(true)}
+                    className="h-12 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs shrink-0"
+                  >
+                    {savingReferId ? <Loader2 className="h-4 w-4 animate-spin" /> : 'Set ID'}
+                  </Button>
+                </div>
+                <p className="text-[11px] font-semibold text-slate-600">
+                  4–24 अक्षर (A-Z, 0-9, -)। सेव करने से पहले सिस्टम चेक करता है कि यह ID किसी और के पास न हो।
+                </p>
+              </div>
+
+              <Button
+                type="button"
+                variant="outline"
+                disabled={savingReferId}
+                onClick={() => handleCreateOrUpdateReferId(false)}
+                className="w-full h-11 rounded-xl bg-white hover:bg-indigo-50 border-2 border-indigo-200 text-indigo-800 font-black text-xs"
+              >
+                {savingReferId ? (
+                  <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-4 w-4 mr-2" />
+                )}
+                Auto-Generate Clean Refer ID
+              </Button>
+
+              {referError && (
+                <p className="text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-3.5 py-2.5">
+                  {referError}
+                </p>
+              )}
+            </CardContent>
+          </Card>
+
+          {/* KYC & Account Security (Light 3D Violet — zero dark screen) */}
+          <Card className="box-3d-violet rounded-[28px] overflow-hidden">
+            <CardContent className="p-6 space-y-5">
+              <div className="flex items-center gap-3.5">
+                <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-violet-500 to-indigo-600 text-white flex items-center justify-center shadow-md shrink-0">
+                  {isKycVerified ? <CheckCircle2 className="h-6 w-6" /> : <ShieldCheck className="h-6 w-6" />}
+                </div>
+                <div>
+                  <p className="text-xs font-bold text-violet-700">Account Verification</p>
+                  <h3 className="text-xl font-black text-slate-900">
+                    {isKycVerified ? 'Verified Partner' : profile?.kycStatus || 'KYC Pending'}
+                  </h3>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div className="rounded-2xl bg-white/95 border border-violet-200 p-3.5">
+                  <p className="text-[11px] font-bold text-slate-500">Wallet Balance</p>
+                  <p className="text-lg font-black text-slate-900 tabular-nums mt-0.5">
+                    ₹{Number(profile?.walletBalance || 0).toLocaleString('en-IN')}
+                  </p>
+                </div>
+                <div className="rounded-2xl bg-white/95 border border-violet-200 p-3.5">
+                  <p className="text-[11px] font-bold text-slate-500">Total Earned</p>
+                  <p className="text-lg font-black text-emerald-700 tabular-nums mt-0.5">
+                    ₹{Number(profile?.totalEarnings || 0).toLocaleString('en-IN')}
+                  </p>
+                </div>
+              </div>
+
+              <div className="rounded-2xl bg-white/90 border border-violet-200 p-4 flex items-start gap-3">
+                <Lock className="h-5 w-5 text-violet-600 shrink-0 mt-0.5" />
+                <p className="text-xs font-semibold text-slate-700 leading-relaxed">
+                  आपका प्रोफाइल, KYC दस्तावेज और Refer ID सुरक्षित Firebase क्लाउड में केवल आपके और वेरिफाइड एडमिन के लिए सुरक्षित हैं।
+                </p>
+              </div>
+
+              <div className="flex flex-col gap-2">
+                <Button
+                  asChild
+                  variant="outline"
+                  className="w-full h-11 rounded-xl bg-white hover:bg-violet-50 border-2 border-violet-200 text-violet-800 font-black text-xs justify-between"
+                >
+                  <Link href="/candidate/kyc">
+                    <span>Manage KYC Documents</span>
+                    <ArrowRight className="h-4 w-4" />
+                  </Link>
+                </Button>
+                <Button
+                  asChild
+                  variant="outline"
+                  className="w-full h-11 rounded-xl bg-white hover:bg-sky-50 border-2 border-sky-200 text-sky-800 font-black text-xs justify-between"
+                >
+                  <Link href="/candidate/referral">
+                    <span>View Referred Vendors</span>
+                    <ArrowRight className="h-4 w-4" />
+                  </Link>
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
+        </div>
+
+        {/* RIGHT COLUMN: PROFILE DETAILS FORM */}
+        <div className="lg:col-span-8 space-y-6">
+          {/* Personal & Contact Details */}
+          <Card className="box-3d-global rounded-[28px] bg-white overflow-hidden">
+            <CardHeader className="p-6 sm:p-8 pb-4 border-b border-slate-100 flex flex-row items-center gap-4">
+              <div className="w-12 h-12 rounded-2xl bg-sky-100 text-sky-700 flex items-center justify-center shrink-0">
+                <User className="h-6 w-6" />
+              </div>
+              <div>
+                <CardTitle className="text-xl sm:text-2xl font-black text-slate-900">Personal &amp; Contact Details</CardTitle>
+                <CardDescription className="text-xs sm:text-sm font-semibold text-slate-500">
+                  आपका नाम, मोबाइल नंबर, पता और व्यक्तिगत जानकारी
+                </CardDescription>
+              </div>
+            </CardHeader>
+            <CardContent className="p-6 sm:p-8 space-y-6">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                <div className="space-y-2">
+                  <Label className="text-xs font-black text-slate-700">Full Name (पूरा नाम) *</Label>
+                  <div className="relative">
+                    <User className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                    <Input
+                      value={formData.name}
+                      onChange={(e) => setFormData({ ...formData, name: e.target.value })}
+                      placeholder="Enter your full name"
+                      className="h-12 pl-10 bg-slate-50 border-2 border-slate-200 focus:border-indigo-400 font-bold text-slate-900 rounded-xl"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <Label className="text-xs font-black text-slate-700">Mobile Number (मोबाइल नंबर)</Label>
+                  <div className="relative">
+                    <Phone className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                    <Input
+                      value={formData.phone}
+                      onChange={(e) => setFormData({ ...formData, phone: e.target.value })}
+                      placeholder="10 digit mobile number"
+                      className="h-12 pl-10 bg-slate-50 border-2 border-slate-200 focus:border-indigo-400 font-bold text-slate-900 rounded-xl tabular-nums"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <Label className="text-xs font-black text-slate-700">Email Address (ईमेल)</Label>
+                  <div className="relative">
+                    <Mail className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                    <Input
+                      value={formData.email}
+                      onChange={(e) => setFormData({ ...formData, email: e.target.value })}
+                      placeholder="name@example.com"
+                      className="h-12 pl-10 bg-slate-50 border-2 border-slate-200 focus:border-indigo-400 font-bold text-slate-900 rounded-xl"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-2">
+                    <Label className="text-xs font-black text-slate-700 flex items-center gap-1">
+                      <Calendar className="h-3.5 w-3.5 text-slate-400" /> Date of Birth
+                    </Label>
+                    <Input
+                      type="date"
+                      value={formData.dob}
+                      onChange={(e) => setFormData({ ...formData, dob: e.target.value })}
+                      className="h-12 bg-slate-50 border-2 border-slate-200 font-bold text-slate-900 rounded-xl"
+                    />
+                  </div>
+
+                  <div className="space-y-2">
+                    <Label className="text-xs font-black text-slate-700">Gender</Label>
+                    <Select value={formData.gender} onValueChange={(v) => setFormData({ ...formData, gender: v })}>
+                      <SelectTrigger className="h-12 bg-slate-50 border-2 border-slate-200 font-bold text-slate-900 rounded-xl">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent className="rounded-xl">
+                        <SelectItem value="male">Male</SelectItem>
+                        <SelectItem value="female">Female</SelectItem>
+                        <SelectItem value="other">Other</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <Label className="text-xs font-black text-slate-700">City (शहर)</Label>
+                  <div className="relative">
+                    <MapPin className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                    <Input
+                      value={formData.city}
+                      onChange={(e) => setFormData({ ...formData, city: e.target.value })}
+                      placeholder="e.g. Jaipur, Patna, Mumbai"
+                      className="h-12 pl-10 bg-slate-50 border-2 border-slate-200 font-bold text-slate-900 rounded-xl"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-2">
+                    <Label className="text-xs font-black text-slate-700">State (राज्य)</Label>
+                    <Input
+                      value={formData.state}
+                      onChange={(e) => setFormData({ ...formData, state: e.target.value })}
+                      placeholder="State"
+                      className="h-12 bg-slate-50 border-2 border-slate-200 font-bold text-slate-900 rounded-xl"
+                    />
+                  </div>
+                  <div className="space-y-2">
+                    <Label className="text-xs font-black text-slate-700">PIN Code</Label>
+                    <Input
+                      value={formData.pincode}
+                      onChange={(e) => setFormData({ ...formData, pincode: e.target.value })}
+                      placeholder="6 digit PIN"
+                      className="h-12 bg-slate-50 border-2 border-slate-200 font-bold text-slate-900 rounded-xl tabular-nums"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <Label className="text-xs font-black text-slate-700">Full Address (पूरा पता)</Label>
+                <Input
+                  value={formData.address}
+                  onChange={(e) => setFormData({ ...formData, address: e.target.value })}
+                  placeholder="House/Shop No., Street, Area, Landmark"
+                  className="h-12 bg-slate-50 border-2 border-slate-200 font-bold text-slate-900 rounded-xl"
+                />
+              </div>
+
+              <div className="space-y-2">
+                <Label className="text-xs font-black text-slate-700">About You / Bio (संक्षिप्त परिचय)</Label>
+                <Textarea
+                  value={formData.summary}
+                  onChange={(e) => setFormData({ ...formData, summary: e.target.value })}
+                  placeholder="अपने काम, अनुभव और फील्ड एरिया के बारे में लिखें..."
+                  className="min-h-[110px] bg-slate-50 border-2 border-slate-200 rounded-2xl p-4 font-semibold text-sm text-slate-900 leading-relaxed"
+                />
               </div>
             </CardContent>
           </Card>
 
-          <Card className="border-none shadow-xl rounded-[48px] bg-[#0a0f1e] text-white p-12 relative overflow-hidden group">
-             <Zap className="h-14 w-14 text-indigo-400 mb-8 animate-pulse" />
-             <h4 className="text-3xl font-black uppercase tracking-tight leading-none">Security <br/> Protocol</h4>
-             <p className="text-slate-400 text-sm mt-6 font-medium leading-relaxed uppercase tracking-tighter">Your professional data is encrypted and sequestered in a private cloud environment. Unauthorized access is blocked by biometrics.</p>
-             <Diamond className="absolute -right-12 -bottom-12 h-64 w-64 opacity-5 rotate-12 transition-transform group-hover:scale-110 duration-1000" />
+          {/* Professional & Business Details */}
+          <Card className="box-3d-global rounded-[28px] bg-white overflow-hidden">
+            <CardHeader className="p-6 sm:p-8 pb-4 border-b border-slate-100 flex flex-row items-center gap-4">
+              <div className="w-12 h-12 rounded-2xl bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
+                <Briefcase className="h-6 w-6" />
+              </div>
+              <div>
+                <CardTitle className="text-xl sm:text-2xl font-black text-slate-900">Work, Skills &amp; Business</CardTitle>
+                <CardDescription className="text-xs sm:text-sm font-semibold text-slate-500">
+                  आपका अनुभव, कौशल और बिजनेस लिंक
+                </CardDescription>
+              </div>
+            </CardHeader>
+            <CardContent className="p-6 sm:p-8 space-y-5">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                <div className="space-y-2">
+                  <Label className="text-xs font-black text-slate-700">Business / Shop Name (Optional)</Label>
+                  <div className="relative">
+                    <Building2 className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                    <Input
+                      value={formData.businessName}
+                      onChange={(e) => setFormData({ ...formData, businessName: e.target.value })}
+                      placeholder="Your business or agency name"
+                      className="h-12 pl-10 bg-slate-50 border-2 border-slate-200 font-bold text-slate-900 rounded-xl"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <Label className="text-xs font-black text-slate-700">Work Experience</Label>
+                  <Input
+                    value={formData.experience}
+                    onChange={(e) => setFormData({ ...formData, experience: e.target.value })}
+                    placeholder="e.g. Fresher, 2 Years Field Sales"
+                    className="h-12 bg-slate-50 border-2 border-slate-200 font-bold text-slate-900 rounded-xl"
+                  />
+                </div>
+
+                <div className="space-y-2 md:col-span-2">
+                  <Label className="text-xs font-black text-slate-700">Key Skills</Label>
+                  <Input
+                    value={formData.skills}
+                    onChange={(e) => setFormData({ ...formData, skills: e.target.value })}
+                    placeholder="e.g. Vendor Onboarding, Field Sales, Merchant Support, CRM"
+                    className="h-12 bg-slate-50 border-2 border-slate-200 font-bold text-slate-900 rounded-xl"
+                  />
+                </div>
+
+                <div className="space-y-2">
+                  <Label className="text-xs font-black text-slate-700">LinkedIn Profile URL</Label>
+                  <div className="relative">
+                    <Globe className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                    <Input
+                      value={formData.linkedin}
+                      onChange={(e) => setFormData({ ...formData, linkedin: e.target.value })}
+                      placeholder="https://linkedin.com/in/..."
+                      className="h-12 pl-10 bg-slate-50 border-2 border-slate-200 font-semibold text-slate-900 rounded-xl"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <Label className="text-xs font-black text-slate-700">Website / Portfolio URL</Label>
+                  <div className="relative">
+                    <Award className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                    <Input
+                      value={formData.portfolio}
+                      onChange={(e) => setFormData({ ...formData, portfolio: e.target.value })}
+                      placeholder="https://..."
+                      className="h-12 pl-10 bg-slate-50 border-2 border-slate-200 font-semibold text-slate-900 rounded-xl"
+                    />
+                  </div>
+                </div>
+              </div>
+            </CardContent>
           </Card>
-        </div>
 
-        <div className="lg:col-span-8 space-y-10">
-           <Card className="border-none shadow-sm rounded-[64px] overflow-hidden bg-white">
-              <CardHeader className="p-16 pb-0 flex flex-row items-center gap-8">
-                 <div className="bg-indigo-50 p-6 rounded-[32px] text-indigo-600 shadow-sm"><User className="h-10 w-10" /></div>
-                 <div>
-                    <CardTitle className="text-3xl font-black text-slate-900 uppercase tracking-tight">Identity Records</CardTitle>
-                    <CardDescription className="text-xs font-bold text-slate-400 uppercase tracking-[0.3em] mt-2">Core identification data nodes</CardDescription>
-                 </div>
-              </CardHeader>
-              <CardContent className="p-16 space-y-10">
-                 <div className="grid md:grid-cols-2 gap-12">
-                    <div className="space-y-4">
-                       <Label className="text-[11px] font-black uppercase tracking-widest text-slate-400 ml-2">Master Name Node</Label>
-                       <Input value={formData.name} onChange={e => setFormData({...formData, name: e.target.value})} className="h-18 bg-slate-50 border-none font-black text-xl rounded-3xl px-8 shadow-inner" />
-                    </div>
-                    <div className="space-y-4">
-                       <Label className="text-[11px] font-black uppercase tracking-widest text-slate-400 ml-2">Contact Frequency (Mobile)</Label>
-                       <Input value={formData.phone} onChange={e => setFormData({...formData, phone: e.target.value})} className="h-18 bg-slate-50 border-none font-black text-xl rounded-3xl px-8 shadow-inner" />
-                    </div>
-                    <div className="space-y-4">
-                       <Label className="text-[11px] font-black uppercase tracking-widest text-slate-400 ml-2">Digital Signal (Email)</Label>
-                       <Input value={formData.email} onChange={e => setFormData({...formData, email: e.target.value})} className="h-18 bg-slate-50 border-none font-bold text-lg rounded-3xl px-8 shadow-inner" />
-                    </div>
-                    <div className="grid grid-cols-2 gap-8">
-                       <div className="space-y-4">
-                          <Label className="text-[11px] font-black uppercase tracking-widest text-slate-400 ml-2">Inception Date</Label>
-                          <Input type="date" value={formData.dob} onChange={e => setFormData({...formData, dob: e.target.value})} className="h-18 bg-slate-50 border-none font-bold rounded-3xl px-8" />
-                       </div>
-                       <div className="space-y-4">
-                          <Label className="text-[11px] font-black uppercase tracking-widest text-slate-400 ml-2">Gender Node</Label>
-                          <Select value={formData.gender} onValueChange={v => setFormData({...formData, gender: v})}>
-                             <SelectTrigger className="h-18 bg-slate-50 border-none font-bold rounded-3xl px-8 shadow-inner"><SelectValue /></SelectTrigger>
-                             <SelectContent className="rounded-3xl shadow-3xl border-none">
-                                <SelectItem value="male">Male Node</SelectItem>
-                                <SelectItem value="female">Female Node</SelectItem>
-                                <SelectItem value="other">Diverse Node</SelectItem>
-                             </SelectContent>
-                          </Select>
-                       </div>
-                    </div>
-                 </div>
-                 <div className="space-y-4">
-                    <Label className="text-[11px] font-black uppercase tracking-widest text-slate-400 ml-2">Professional Summary Payload</Label>
-                    <Textarea value={formData.summary} onChange={e => setFormData({...formData, summary: e.target.value})} className="min-h-[160px] bg-slate-50 border-none rounded-[40px] p-10 font-medium text-lg leading-relaxed shadow-inner" />
-                 </div>
-              </CardContent>
-           </Card>
-
-           <Card className="border-none shadow-sm rounded-[64px] overflow-hidden bg-white">
-              <CardHeader className="p-16 pb-0 flex flex-row items-center gap-8">
-                 <div className="bg-emerald-50 p-6 rounded-[32px] text-emerald-600 shadow-sm"><Briefcase className="h-10 w-10" /></div>
-                 <div>
-                    <CardTitle className="text-3xl font-black text-slate-900 uppercase tracking-tight">Skill Matrix</CardTitle>
-                    <CardDescription className="text-xs font-bold text-slate-400 uppercase tracking-[0.3em] mt-2">Professional experience and tools</CardDescription>
-                 </div>
-              </CardHeader>
-              <CardContent className="p-16 space-y-12">
-                 <div className="grid md:grid-cols-2 gap-12">
-                    <div className="space-y-4">
-                       <Label className="text-[11px] font-black uppercase tracking-widest text-slate-400 ml-2">Years of Field Ops</Label>
-                       <Input value={formData.experience} onChange={e => setFormData({...formData, experience: e.target.value})} className="h-18 bg-slate-50 border-none font-black text-xl rounded-3xl px-8 shadow-inner" />
-                    </div>
-                    <div className="space-y-4">
-                       <Label className="text-[11px] font-black uppercase tracking-widest text-slate-400 ml-2">Master Toolset (Skills)</Label>
-                       <Input value={formData.skills} onChange={e => setFormData({...formData, skills: e.target.value})} placeholder="e.g. Sales, CRM, Excel, Leadership" className="h-18 bg-slate-50 border-none font-black text-xl rounded-3xl px-8 shadow-inner" />
-                    </div>
-                 </div>
-                 <div className="grid md:grid-cols-2 gap-12">
-                    <div className="space-y-4">
-                       <Label className="text-[11px] font-black uppercase tracking-widest text-slate-400 ml-2">LinkedIn Portal URL</Label>
-                       <div className="relative group">
-                          <Globe className="absolute left-6 top-1/2 -translate-y-1/2 h-6 w-6 text-slate-300" />
-                          <Input value={formData.linkedin} onChange={e => setFormData({...formData, linkedin: e.target.value})} className="h-18 bg-slate-50 border-none pl-16 font-bold rounded-3xl" />
-                       </div>
-                    </div>
-                    <div className="space-y-4">
-                       <Label className="text-[11px] font-black uppercase tracking-widest text-slate-400 ml-2">Portfolio Node URL</Label>
-                       <div className="relative group">
-                          <Award className="absolute left-6 top-1/2 -translate-y-1/2 h-6 w-6 text-slate-300" />
-                          <Input value={formData.portfolio} onChange={e => setFormData({...formData, portfolio: e.target.value})} className="h-18 bg-slate-50 border-none pl-16 font-bold rounded-3xl" />
-                       </div>
-                    </div>
-                 </div>
-              </CardContent>
-           </Card>
-
-           <Button 
-              onClick={handleSaveProfile}
-              disabled={isSaving}
-              className="w-full h-24 bg-indigo-600 hover:bg-indigo-700 text-white font-black uppercase tracking-[0.5em] text-2xl rounded-[40px] shadow-3xl transition-all active:scale-95"
-           >
-              {isSaving ? <Loader2 className="animate-spin h-10 w-10" /> : <><Save className="mr-4 h-8 w-8" /> Synchronize Command Node</>}
-           </Button>
+          <Button
+            type="button"
+            onClick={handleSaveProfile}
+            disabled={isSaving}
+            className="w-full h-14 bg-gradient-to-r from-indigo-600 via-blue-600 to-sky-600 hover:from-indigo-700 hover:to-sky-700 text-white font-black text-base rounded-2xl shadow-xl transition-transform active:scale-[0.99]"
+          >
+            {isSaving ? (
+              <>
+                <Loader2 className="animate-spin h-5 w-5 mr-2" /> Saving Profile...
+              </>
+            ) : (
+              <>
+                <Save className="h-5 w-5 mr-2" /> Save Profile Changes
+              </>
+            )}
+          </Button>
         </div>
       </div>
     </div>

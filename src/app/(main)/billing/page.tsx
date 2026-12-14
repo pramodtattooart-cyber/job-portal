@@ -258,7 +258,7 @@ export default function BillBookPage() {
               To use the Bill Book feature, you first need to save your business profile in Settings.
             </p>
             <Button asChild variant="default" className="bg-amber-600 hover:bg-amber-700 text-white rounded-xl">
-              <Link href="/admin/settings">Go to Business Settings</Link>
+              <Link href="/settings">Go to Business Settings</Link>
             </Button>
           </CardContent>
         </Card>

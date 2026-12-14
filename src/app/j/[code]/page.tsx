@@ -79,10 +79,12 @@ export default function ShortJobLinkPage() {
   }
 
   return (
-    <div className="min-h-[100dvh] bg-[#060911] text-white flex flex-col items-center justify-center p-6 text-center gap-4">
-      <Loader2 className="h-10 w-10 animate-spin text-blue-500" />
-      <p className="text-xs font-black uppercase tracking-[0.3em] text-slate-300">
-        Opening Job Apply Form...
+    <div className="min-h-[100dvh] bg-gradient-to-br from-sky-50 via-white to-indigo-50 text-slate-900 flex flex-col items-center justify-center p-6 text-center gap-4">
+      <div className="w-16 h-16 rounded-3xl bg-gradient-to-br from-sky-500 to-indigo-600 flex items-center justify-center shadow-xl border-2 border-white">
+        <Loader2 className="h-8 w-8 animate-spin text-white" />
+      </div>
+      <p className="text-sm font-black uppercase tracking-[0.25em] text-sky-800">
+        Opening Job Application Form...
       </p>
     </div>
   );

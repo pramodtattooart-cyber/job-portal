@@ -1,24 +1,21 @@
-
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { useFirestore, useUser, useCollection, useDoc } from '@/firebase';
-import { collection, doc, query, where } from 'firebase/firestore';
-import { Card, CardContent, CardHeader, CardTitle, CardDescription, CardFooter } from '@/components/ui/card';
+import { collection, doc } from 'firebase/firestore';
+import { Card, CardContent, CardHeader, CardTitle, CardFooter } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { 
-  Crown, 
-  CheckCircle2, 
-  ChevronRight, 
-  Zap, 
-  Sparkles, 
-  IndianRupee, 
-  Loader2, 
-  Lock,
+import {
+  Crown,
+  CheckCircle2,
+  ChevronRight,
+  Zap,
+  Sparkles,
+  Loader2,
   PlayCircle,
-  Star,
-  ShieldCheck
+  ShieldCheck,
+  AlertCircle,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useRouter } from 'next/navigation';
@@ -27,114 +24,178 @@ export default function CandidatePricingPortal() {
   const { user } = useUser();
   const db = useFirestore();
   const router = useRouter();
-  const { data: plans, loading } = useCollection<any>(db ? collection(db, 'subscription_plans') : null);
-  const { data: profile } = useDoc<any>(db && user ? doc(db, 'candidates', user.uid) : null);
+
+  const plansRef = useMemo(() => (db ? collection(db, 'subscription_plans') : null), [db]);
+  const { data: plans, loading } = useCollection<any>(plansRef);
+
+  const profileRef = useMemo(() => (db && user ? doc(db, 'candidates', user.uid) : null), [db, user]);
+  const { data: profile } = useDoc<any>(profileRef);
 
   const [isClient, setIsClient] = useState(false);
   useEffect(() => setIsClient(true), []);
 
-  if (!isClient || loading) return <div className="flex flex-col items-center justify-center h-[80vh] gap-6"><Loader2 className="h-16 w-16 animate-spin text-blue-600" /><p className="text-[12px] font-black uppercase tracking-[0.5em] text-slate-400">Syncing Tier Options...</p></div>;
+  if (!isClient || loading) {
+    return (
+      <div className="flex flex-col items-center justify-center h-[70vh] gap-5">
+        <Loader2 className="h-12 w-12 animate-spin text-sky-600" />
+        <p className="text-xs font-black uppercase tracking-widest text-slate-500">
+          Loading Live Membership Plans...
+        </p>
+      </div>
+    );
+  }
 
   const currentPlanId = profile?.subscription?.planId;
+  const sortedPlans = [...(plans || [])].sort((a, b) => Number(a.price || 0) - Number(b.price || 0));
 
   return (
-    <div className="space-y-16 pb-20 max-w-7xl mx-auto animate-in fade-in duration-1000">
-      <header className="text-center space-y-6">
-        <div className="flex items-center justify-center gap-3">
-            <Badge className="bg-indigo-600 text-white border-none px-6 py-2 rounded-full font-black text-[11px] uppercase tracking-[0.4em] shadow-2xl shadow-indigo-600/30">
-               Elite Access Tunnel
-            </Badge>
+    <div className="space-y-10 pb-20 max-w-7xl mx-auto animate-in fade-in duration-500">
+      <header className="box-3d-sky rounded-[36px] p-8 sm:p-12 text-center space-y-4">
+        <div className="flex items-center justify-center">
+          <Badge className="bg-gradient-to-r from-sky-600 to-indigo-600 text-white border-none px-5 py-1.5 rounded-full font-black text-[11px] uppercase tracking-widest shadow-md">
+            Agent Plans &amp; Upgrades
+          </Badge>
         </div>
-        <h2 className="text-7xl font-black text-slate-900 tracking-tighter uppercase leading-[0.8]">Elevate Your <br/> <span className="text-indigo-600">Earnings Node.</span></h2>
-        <p className="text-slate-500 font-medium text-xl max-w-3xl mx-auto leading-relaxed">
-          Subscribing to a training tier unlocks premium high-payout tasks, HD video modules, and priority administrative audit.
+        <h2 className="text-4xl sm:text-5xl font-black text-slate-950 tracking-tight uppercase leading-tight">
+          Elevate Your <span className="text-sky-600">Earning Potential</span>
+        </h2>
+        <p className="text-slate-700 font-bold text-base sm:text-lg max-w-2xl mx-auto leading-relaxed">
+          हाई-कमीशन कैंपेन, प्रीमियम ट्रेनिंग मॉड्यूल और फास्ट पेआउट अनलॉक करने के लिए अपना प्लान चुनें।
         </p>
       </header>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-12">
-          {plans?.map((plan) => (
-              <Card key={plan.id} className={cn(
-                  "border-none shadow-sm bg-white rounded-[64px] overflow-hidden group hover:shadow-3xl transition-all duration-700 relative flex flex-col",
-                  currentPlanId === plan.id && "ring-8 ring-indigo-600/10 scale-105 shadow-3xl"
-              )}>
-                  {plan.price > 1000 && (
-                      <div className="absolute top-8 right-8 z-10">
-                          <Badge className="bg-amber-500 text-white font-black uppercase text-[8px] tracking-[0.3em] px-3 py-1 shadow-lg shadow-amber-500/30 rotate-12">MOST POPULAR</Badge>
-                      </div>
-                  )}
-                  <CardHeader className="p-16 pb-10 border-b border-slate-50 bg-slate-50/40">
-                      <div className="h-18 w-18 bg-indigo-600 rounded-[28px] flex items-center justify-center text-white shadow-2xl mb-8 group-hover:rotate-12 transition-transform duration-500">
-                          <Crown className="h-9 w-9" />
-                      </div>
-                      <CardTitle className="text-4xl font-black text-slate-900 uppercase tracking-tighter leading-none mb-4">{plan.name}</CardTitle>
-                      <div className="flex items-baseline gap-2">
-                         <span className="text-5xl font-black text-slate-900">₹{plan.price.toLocaleString()}</span>
-                         <span className="text-sm font-black text-slate-400 uppercase tracking-widest">/ {plan.durationDays} Days</span>
-                      </div>
-                  </CardHeader>
-                  <CardContent className="p-16 space-y-8 flex-1">
-                      <div className="space-y-5">
-                          {plan.benefits?.map((b: string, i: number) => (
-                              <div key={i} className="flex items-center gap-5">
-                                  <div className="h-7 w-7 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center">
-                                      <CheckCircle2 className="h-4 w-4" />
-                                  </div>
-                                  <span className="text-sm font-black text-slate-600 uppercase tracking-tight">{b}</span>
-                              </div>
-                          ))}
-                      </div>
-                  </CardContent>
-                  <CardFooter className="p-16 pt-0">
-                      <Button 
-                        onClick={() => router.push(`/candidate/checkout?planId=${plan.id}`)}
-                        disabled={currentPlanId === plan.id}
-                        className={cn(
-                            "w-full h-20 font-black uppercase tracking-[0.3em] text-lg rounded-[32px] transition-all active:scale-95 shadow-2xl",
-                            currentPlanId === plan.id ? "bg-emerald-100 text-emerald-600 opacity-100" : "bg-[#0a0f1e] hover:bg-indigo-600 text-white shadow-[#0a0f1e]/30"
-                        )}
-                      >
-                          {currentPlanId === plan.id ? (
-                              <><ShieldCheck className="mr-3 h-6 w-6" /> Node Active</>
-                          ) : (
-                              <>Initiate Access <ChevronRight className="ml-3 h-6 w-6" /></>
-                          )}
-                      </Button>
-                  </CardFooter>
-              </Card>
-          ))}
-      </div>
-
-      {/* Comparison Node */}
-      <Card className="border-none shadow-sm rounded-[64px] bg-[#0a0f1e] p-20 text-white relative overflow-hidden group">
-          <div className="relative z-10 grid md:grid-cols-2 gap-20">
-              <div className="space-y-8">
-                  <div className="bg-indigo-600/20 w-fit p-6 rounded-[32px] border border-indigo-500/20 shadow-xl">
-                      <Sparkles className="h-10 w-10 text-indigo-400 animate-pulse" />
-                  </div>
-                  <h3 className="text-5xl font-black uppercase tracking-tighter leading-none">Enterprise <br/> Level 1 Portal.</h3>
-                  <p className="text-slate-400 text-xl font-medium leading-relaxed uppercase tracking-tighter">
-                      Certified partners experience a <span className="text-white font-black">400% increase</span> in daily task availability. Your investment node ROI initializes in just <span className="text-white font-black">48 hours</span>.
-                  </p>
-              </div>
-              <div className="space-y-12 flex flex-col justify-center">
-                  <FeatureLine icon={Zap} label="Instant Node Activation" />
-                  <FeatureLine icon={PlayCircle} iconColor="text-purple-400" label="Unlimited Training Modules" />
-                  <FeatureLine icon={ShieldCheck} iconColor="text-emerald-400" label="Priority Administrative Review" />
-              </div>
+      {sortedPlans.length === 0 ? (
+        <Card className="box-3d-global rounded-[32px] p-12 text-center space-y-4">
+          <div className="h-16 w-16 rounded-2xl bg-sky-100 text-sky-600 flex items-center justify-center mx-auto">
+            <AlertCircle className="h-8 w-8" />
           </div>
-          <Crown className="absolute -right-20 -bottom-20 h-96 w-96 opacity-5 rotate-12 transition-transform group-hover:scale-110 duration-1000" />
+          <h3 className="text-xl font-black text-slate-950 uppercase">No Active Plans Published Yet</h3>
+          <p className="text-sm font-bold text-slate-600 max-w-md mx-auto">
+            जैसे ही नए सब्सक्रिप्शन प्लान पब्लिश होंगे, वे तुरंत यहां लाइव दिखने लगेंगे।
+          </p>
+        </Card>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-7">
+          {sortedPlans.map((plan, idx) => {
+            const isCurrent = currentPlanId === plan.id;
+            const isPopular = idx === 1 || Number(plan.price || 0) > 1000;
+            const boxClass = idx % 3 === 0 ? 'box-3d-sky' : idx % 3 === 1 ? 'box-3d-lavender' : 'box-3d-emerald';
+            const iconBg =
+              idx % 3 === 0
+                ? 'from-sky-500 to-blue-600'
+                : idx % 3 === 1
+                ? 'from-indigo-500 to-violet-600'
+                : 'from-emerald-500 to-teal-600';
+
+            return (
+              <Card
+                key={plan.id}
+                className={cn(
+                  boxClass,
+                  'rounded-[36px] overflow-hidden relative flex flex-col transition-all duration-300',
+                  isCurrent && 'ring-4 ring-emerald-400'
+                )}
+              >
+                {isPopular && (
+                  <div className="absolute top-6 right-6 z-10">
+                    <Badge className="bg-amber-500 text-white border-none font-black uppercase text-[10px] tracking-wider px-3 py-1 shadow-md">
+                      MOST POPULAR
+                    </Badge>
+                  </div>
+                )}
+                <CardHeader className="p-8 pb-6 border-b border-white/70 bg-white/60">
+                  <div
+                    className={cn(
+                      'h-15 w-15 rounded-2xl bg-gradient-to-br flex items-center justify-center text-white shadow-lg border-2 border-white mb-5',
+                      iconBg
+                    )}
+                  >
+                    <Crown className="h-7 w-7" />
+                  </div>
+                  <CardTitle className="text-2xl sm:text-3xl font-black text-slate-950 uppercase tracking-tight leading-none mb-3">
+                    {plan.name}
+                  </CardTitle>
+                  <div className="flex items-baseline gap-2">
+                    <span className="text-4xl font-black text-slate-950">
+                      ₹{Number(plan.price || 0).toLocaleString()}
+                    </span>
+                    <span className="text-xs font-black text-slate-600 uppercase tracking-wider">
+                      / {plan.durationDays || 30} Days
+                    </span>
+                  </div>
+                </CardHeader>
+                <CardContent className="p-8 space-y-4 flex-1 bg-white/80">
+                  <div className="space-y-3.5">
+                    {(plan.benefits || []).map((b: string, i: number) => (
+                      <div key={i} className="flex items-start gap-3">
+                        <div className="h-6 w-6 rounded-lg bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0 mt-0.5">
+                          <CheckCircle2 className="h-4 w-4" />
+                        </div>
+                        <span className="text-sm font-bold text-slate-800">{b}</span>
+                      </div>
+                    ))}
+                  </div>
+                </CardContent>
+                <CardFooter className="p-8 pt-4 bg-white/80">
+                  <Button
+                    onClick={() => router.push(`/candidate/checkout?planId=${plan.id}`)}
+                    disabled={isCurrent}
+                    className={cn(
+                      'w-full h-14 font-black uppercase tracking-wider text-sm rounded-2xl transition-all',
+                      isCurrent
+                        ? 'bg-emerald-100 text-emerald-800 border-2 border-emerald-300 opacity-100'
+                        : 'btn-3d-primary text-white'
+                    )}
+                  >
+                    {isCurrent ? (
+                      <>
+                        <ShieldCheck className="mr-2 h-5 w-5" /> Plan Active
+                      </>
+                    ) : (
+                      <>
+                        Activate Now <ChevronRight className="ml-2 h-5 w-5" />
+                      </>
+                    )}
+                  </Button>
+                </CardFooter>
+              </Card>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Bright Light 3D Benefits Banner */}
+      <Card className="box-3d-lavender rounded-[36px] p-8 sm:p-12 relative overflow-hidden">
+        <div className="grid md:grid-cols-2 gap-8 items-center">
+          <div className="space-y-4">
+            <div className="bg-gradient-to-br from-indigo-500 to-violet-600 w-fit p-4 rounded-2xl text-white shadow-lg border-2 border-white">
+              <Sparkles className="h-8 w-8" />
+            </div>
+            <h3 className="text-3xl sm:text-4xl font-black text-slate-950 uppercase tracking-tight leading-tight">
+              Verified Partner Advantage
+            </h3>
+            <p className="text-slate-700 text-base font-bold leading-relaxed">
+              सर्टिफाइड पार्टनर्स को प्रायोरिटी वेरिफिकेशन, अनलिमिटेड ट्रेनिंग मॉड्यूल और सीधे बैंक/UPI पेआउट की सुविधा मिलती है।
+            </p>
+          </div>
+          <div className="space-y-4">
+            <FeatureLine icon={Zap} iconBg="from-sky-500 to-blue-600" label="Instant Live Plan Activation" />
+            <FeatureLine icon={PlayCircle} iconBg="from-indigo-500 to-violet-600" label="Full HD Training Library" />
+            <FeatureLine icon={ShieldCheck} iconBg="from-emerald-500 to-teal-600" label="Priority KYC & Payout Support" />
+          </div>
+        </div>
       </Card>
     </div>
   );
 }
 
-function FeatureLine({ icon: Icon, label, iconColor = "text-indigo-400" }: any) {
-    return (
-        <div className="flex items-center gap-6 group/item">
-            <div className={cn("p-4 rounded-2xl bg-white/5 border border-white/10 shadow-xl transition-all group-hover/item:scale-110", iconColor)}>
-                <Icon className="h-8 w-8" />
-            </div>
-            <span className="text-xl font-black uppercase tracking-widest">{label}</span>
-        </div>
-    )
+function FeatureLine({ icon: Icon, label, iconBg }: any) {
+  return (
+    <div className="flex items-center gap-4 bg-white/90 border-2 border-white rounded-2xl p-4 shadow-sm">
+      <div className={cn('p-3 rounded-xl bg-gradient-to-br text-white shadow-md shrink-0', iconBg)}>
+        <Icon className="h-6 w-6" />
+      </div>
+      <span className="text-base font-black text-slate-900 uppercase tracking-tight">{label}</span>
+    </div>
+  );
 }

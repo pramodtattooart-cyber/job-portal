@@ -145,17 +145,17 @@ export default function KycVerificationPage() {
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-10">
         <div className="lg:col-span-4 space-y-8">
-           <Card className="border-none shadow-2xl rounded-[56px] bg-[#0a0f1e] text-white p-12 relative overflow-hidden group">
-              <div className="relative z-10 space-y-8">
-                  <div className="bg-blue-600/20 w-fit p-5 rounded-3xl border border-blue-500/20 shadow-xl">
-                      <Lock className="h-10 w-10 text-blue-400 animate-pulse" />
+           <Card className="box-3d-emerald rounded-[40px] text-slate-900 p-10 relative overflow-hidden group">
+              <div className="relative z-10 space-y-6">
+                  <div className="bg-gradient-to-br from-emerald-500 to-teal-600 w-fit p-4 rounded-3xl border-2 border-white shadow-lg">
+                      <Lock className="h-9 w-9 text-white animate-pulse" />
                   </div>
-                  <h3 className="text-3xl font-black uppercase tracking-tight leading-none">Encrypted <br/> Vault.</h3>
-                  <p className="text-slate-400 text-sm font-medium leading-relaxed uppercase tracking-tighter">
-                     All documents are sequestered using AES-256 GCM encryption. Data is accessed only by verified administrative nodes.
+                  <h3 className="text-3xl font-black uppercase tracking-tight leading-none text-emerald-950">Encrypted <br/> Cloud Vault</h3>
+                  <p className="text-slate-700 text-sm font-bold leading-relaxed uppercase tracking-tighter">
+                     All KYC documents are privately protected in Google Cloud Storage with strict Owner &amp; Admin-only security rules.
                   </p>
               </div>
-              <ShieldCheck className="absolute -right-12 -bottom-12 h-72 w-72 opacity-5 text-white rotate-12 transition-transform group-hover:scale-110 duration-1000" />
+              <ShieldCheck className="absolute -right-12 -bottom-12 h-64 w-64 text-emerald-500/15 rotate-12 transition-transform group-hover:scale-110 duration-1000" />
            </Card>
 
            <div className="p-10 bg-indigo-50 border-4 border-white rounded-[56px] shadow-inner space-y-6">

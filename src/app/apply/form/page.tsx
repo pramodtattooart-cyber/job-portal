@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useEffect, Suspense, useRef, useMemo } from 'react';
+import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
@@ -39,12 +40,15 @@ import {
   Building2,
   CalendarClock,
   AlertCircle,
-  RefreshCw
+  RefreshCw,
+  Copy,
+  Check,
+  ArrowLeft
 } from 'lucide-react';
 import Image from 'next/image';
 import { cn } from '@/lib/utils';
-import { useFirestore, useUser, useStorage, useDoc } from '@/firebase';
-import { doc, setDoc, getDoc } from 'firebase/firestore';
+import { useFirestore, useUser, useStorage, useDoc, useCollection } from '@/firebase';
+import { doc, setDoc, getDoc, addDoc, collection, query, where, getDocs, limit } from 'firebase/firestore';
 import { uploadMediaFile } from '@/lib/upload-media';
 import { useToast } from '@/hooks/use-toast';
 import { errorEmitter } from '@/firebase/error-emitter';
@@ -139,7 +143,9 @@ function ApplyFormContent() {
   const [activeVideoIdx, setActiveVideoIdx] = useState<number | null>(null);
   const [workerId, setWorkerId] = useState('SUP-2026-8841');
   const [referralId] = useState('REF-SUP884');
-  const [paymentMethod, setPaymentMethod] = useState('UPI');
+  const [paymentMethod, setPaymentMethod] = useState('upi_direct');
+  const [paymentUtr, setPaymentUtr] = useState('');
+  const [copiedUpiId, setCopiedUpiId] = useState(false);
   const [activeCandidateDocId, setActiveCandidateDocId] = useState<string | null>(null);
   const [activeApplicationId, setActiveApplicationId] = useState<string | null>(null);
   const [submittedAtMs, setSubmittedAtMs] = useState<number | null>(null);
@@ -151,19 +157,81 @@ function ApplyFormContent() {
 
   const db = useFirestore();
   const storage = useStorage();
-  const { user: authUser } = useUser();
+  const { user: authUser, loading: authLoading } = useUser();
   const { toast } = useToast();
+
+  // Live Admin Payment Settings & Active Gateways
+  const paymentConfigRef = useMemo(() => (db ? doc(db, 'site_settings', 'payment_config') : null), [db]);
+  const { data: livePaymentConfig } = useDoc<any>(paymentConfigRef);
+
+  const liveGatewaysRef = useMemo(() => (db ? collection(db, 'payment_gateways') : null), [db]);
+  const { data: rawPaymentGateways } = useCollection<any>(liveGatewaysRef);
+
+  const activeLiveGateways = useMemo(() => {
+    const enabled = (rawPaymentGateways || []).filter((g: any) => Boolean(g.enabled));
+    if (enabled.length > 0) return enabled;
+    return [
+      {
+        id: 'upi_direct',
+        name: 'UPI / QR',
+        enabled: true,
+        upiId: livePaymentConfig?.upiId || '',
+        qrUrl: livePaymentConfig?.upiQrUrl || '',
+        merchantId: livePaymentConfig?.upiMerchantName || 'JobConnect Pro AI',
+        instructions: livePaymentConfig?.paymentInstructions || '',
+      },
+    ];
+  }, [rawPaymentGateways, livePaymentConfig]);
+
+  useEffect(() => {
+    if (activeLiveGateways.length > 0 && !activeLiveGateways.some((g: any) => (g.id || g.name) === paymentMethod)) {
+      setPaymentMethod(activeLiveGateways[0].id || activeLiveGateways[0].name);
+    }
+  }, [activeLiveGateways, paymentMethod]);
+
+  const selectedLiveGateway = useMemo(
+    () => activeLiveGateways.find((g: any) => (g.id || g.name) === paymentMethod) || activeLiveGateways[0] || null,
+    [activeLiveGateways, paymentMethod]
+  );
 
   const jobDocRef = useMemo(
     () => (db && jobId && jobId !== 'general' ? doc(db, 'jobs', jobId) : null),
     [db, jobId]
   );
-  const { data: selectedJob } = useDoc<Job & { photoUrl?: string; trainingFee?: number }>(jobDocRef);
+  const { data: explicitJob } = useDoc<Job & { photoUrl?: string; trainingFee?: number }>(jobDocRef);
+  const [fallbackPublishedJob, setFallbackPublishedJob] = useState<(Job & { photoUrl?: string; trainingFee?: number }) | null>(null);
+
+  useEffect(() => {
+    if (!db || (jobId && jobId !== 'general')) {
+      setFallbackPublishedJob(null);
+      return;
+    }
+    let active = true;
+    getDocs(query(collection(db, 'jobs'), where('status', '==', 'Published'), limit(10)))
+      .then((snap) => {
+        if (!active || snap.empty) return;
+        const sorted = snap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<Job, 'id'>) }))
+          .sort((a, b) => Date.parse(String(b.createdAt || '')) - Date.parse(String(a.createdAt || '')));
+        if (sorted[0]) {
+          setFallbackPublishedJob(sorted[0] as Job & { photoUrl?: string; trainingFee?: number });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [db, jobId]);
+
+  const selectedJob = explicitJob || fallbackPublishedJob;
 
   const trainingFeeAmount = useMemo(() => {
-    const fee = Number(selectedJob?.trainingFee);
-    return Number.isFinite(fee) && fee > 0 ? fee : 1000;
-  }, [selectedJob]);
+    const jobFee = Number(selectedJob?.trainingFee);
+    if (Number.isFinite(jobFee) && jobFee > 0) return jobFee;
+    const globalFee = Number(livePaymentConfig?.defaultTrainingFee);
+    if (Number.isFinite(globalFee) && globalFee > 0) return globalFee;
+    return 1000;
+  }, [selectedJob, livePaymentConfig]);
 
   // Restore pending application if the candidate returns while waiting for Admin Approval
   useEffect(() => {
@@ -376,12 +444,13 @@ function ApplyFormContent() {
     if (!file) return;
     setUploadingField(fieldName);
     try {
-      const url = await uploadMediaFile(storage, `kyc/${Date.now()}_${file.name}`, file, {
-        maxDimension: 600,
-        quality: 0.65,
+      const storageOwnerPath = authUser?.uid || 'applicant';
+      const url = await uploadMediaFile(storage, `kyc/${storageOwnerPath}/${Date.now()}_${file.name}`, file, {
+        maxDimension: 800,
+        quality: 0.72,
       });
       setKycUrls((prev: any) => ({ ...prev, [fieldName]: url }));
-      toast({ title: 'Document Uploaded', description: 'Document saved and ready to send to Admin.' });
+      toast({ title: 'Document Uploaded', description: 'Document safely saved in Cloud Storage and ready for Admin approval.' });
     } catch (err) {
       console.error('Apply form document upload error:', err);
       toast({
@@ -395,12 +464,123 @@ function ApplyFormContent() {
     }
   };
 
+  const [validationError, setValidationError] = useState<string | null>(null);
+  const [copiedAppId, setCopiedAppId] = useState(false);
+
+  const validateCurrentStep = (step: number): string | null => {
+    const v = form.getValues();
+    if (step === 1) {
+      if (!(v.fullName || '').trim() || (v.fullName || '').trim().length < 2) {
+        return 'कृपया अपना पूरा नाम (Full Name) सही से दर्ज करें।';
+      }
+      if (!(v.fatherName || '').trim()) {
+        return 'कृपया पिता का नाम (Father Name) दर्ज करें।';
+      }
+      const digits = (v.phone || '').replace(/\D/g, '');
+      if (digits.length < 10) {
+        return 'कृपया सही 10 अंकों का मोबाइल नंबर (Mobile Number) दर्ज करें।';
+      }
+      if (!(v.email || '').trim() || !(v.email || '').includes('@')) {
+        return 'कृपया सही ईमेल पता (Valid Email Address) दर्ज करें।';
+      }
+      if (!(v.address || '').trim() || !(v.city || '').trim() || !(v.state || '').trim()) {
+        return 'कृपया पूरा पता, शहर और राज्य (Address, City & State) दर्ज करें।';
+      }
+      const pinDigits = (v.pincode || '').replace(/\D/g, '');
+      if (pinDigits.length !== 6) {
+        return 'कृपया सही 6 अंकों का PIN Code दर्ज करें।';
+      }
+    }
+    if (step === 3) {
+      const aadharDigits = (v.aadharNumber || '').replace(/\D/g, '');
+      if (aadharDigits.length !== 12) {
+        return 'कृपया सही 12 अंकों का आधार कार्ड नंबर (Aadhaar Number) दर्ज करें।';
+      }
+      const panClean = (v.panNumber || '').trim().toUpperCase();
+      if (!/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(panClean)) {
+        return 'कृपया सही PAN Card नंबर दर्ज करें (उदाहरण: ABCDE1234F)।';
+      }
+      if (!kycUrls.aadharFrontUrl) {
+        return 'कृपया आधार कार्ड फ्रंट (Aadhaar Front) अपलोड करें।';
+      }
+      if (!kycUrls.panUrl) {
+        return 'कृपया पैन कार्ड (PAN Card) अपलोड करें।';
+      }
+    }
+    return null;
+  };
+
   const submitDocumentsToAdmin = async () => {
+    setValidationError(null);
+    if (!authUser?.uid) {
+      toast({
+        title: 'Login Required',
+        description: 'कृपया जॉब अप्लाई करने के लिए पहले अपना अकाउंट बनाएं या लॉगिन करें।',
+        variant: 'destructive',
+      });
+      router.push('/login');
+      return;
+    }
+
+    const step1Err = validateCurrentStep(1);
+    if (step1Err) {
+      setValidationError(step1Err);
+      setCurrentStep(1);
+      toast({ title: 'Validation Error', description: step1Err, variant: 'destructive' });
+      return;
+    }
+    const step3Err = validateCurrentStep(3);
+    if (step3Err) {
+      setValidationError(step3Err);
+      toast({ title: 'Validation Error', description: step3Err, variant: 'destructive' });
+      return;
+    }
+
     setIsSubmitting(true);
     const values = form.getValues();
+    const targetCandidateUid = authUser.uid;
+
+    // Duplicate Application Prevention: check if this user already has an active application for this job
+    if (db && !activeApplicationId) {
+      try {
+        const dupQuery = query(
+          collection(db, 'applications'),
+          where('candidateUid', '==', targetCandidateUid)
+        );
+        const dupSnap = await getDocs(dupQuery);
+        const existing = dupSnap.docs.find((d) => {
+          const data = d.data();
+          return (
+            String(data.jobId || '') === String(jobId || '') &&
+            String(data.status || '') !== 'Rejected'
+          );
+        });
+        if (existing) {
+          const existingData = existing.data();
+          const existingAppId = existing.id;
+          const existingWorkerId = existingData.candidateId || workerId;
+          setActiveApplicationId(existingAppId);
+          setWorkerId(existingWorkerId);
+          setActiveCandidateDocId(targetCandidateUid);
+          if (existingData.status === 'Approved' || existingData.status === 'Verified') {
+            setAdminApproved(true);
+          }
+          setCurrentStep(4);
+          setMaxUnlockedStep(4);
+          setIsSubmitting(false);
+          toast({
+            title: 'Duplicate Submission Prevented',
+            description: `आप इस जॉब के लिए पहले ही आवेदन कर चुके हैं। Application ID: ${existingAppId}`,
+          });
+          return;
+        }
+      } catch (dupErr) {
+        console.warn('Duplicate check skipped:', dupErr);
+      }
+    }
+
     const randomNum = Math.floor(1000 + Math.random() * 9000);
     const generatedWorkerId = `SUP-2026-${randomNum}`;
-    const targetCandidateUid = authUser?.uid || `CAND_${generatedWorkerId}`;
     const generatedAppId = activeApplicationId || `APP_${Date.now()}_${randomNum}`;
     const nowIso = new Date().toISOString();
 
@@ -572,6 +752,14 @@ function ApplyFormContent() {
   };
 
   const handleNext = async () => {
+    const errMsg = validateCurrentStep(currentStep);
+    if (errMsg) {
+      setValidationError(errMsg);
+      toast({ title: 'कृपया सही जानकारी भरें', description: errMsg, variant: 'destructive' });
+      return;
+    }
+    setValidationError(null);
+
     if (currentStep === 3) {
       await submitDocumentsToAdmin();
       return;
@@ -580,6 +768,16 @@ function ApplyFormContent() {
     setCurrentStep((prev) => prev + 1);
     setMaxUnlockedStep((prev) => Math.max(prev, currentStep + 1));
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const copyApplicationId = () => {
+    const idToCopy = activeApplicationId || workerId;
+    if (!idToCopy || typeof navigator === 'undefined') return;
+    navigator.clipboard?.writeText(idToCopy).then(() => {
+      setCopiedAppId(true);
+      toast({ title: 'Application ID Copied', description: idToCopy });
+      setTimeout(() => setCopiedAppId(false), 2000);
+    });
   };
 
   const handleCheckApproval = async () => {
@@ -633,19 +831,59 @@ function ApplyFormContent() {
   };
 
   const handlePayTrainingFee = async () => {
+    const gwLabel = selectedLiveGateway?.name || paymentMethod || 'UPI';
+    const hasLiveUpiOrLink = Boolean(
+      selectedLiveGateway?.upiId ||
+        selectedLiveGateway?.qrUrl ||
+        selectedLiveGateway?.checkoutUrl ||
+        livePaymentConfig?.upiId ||
+        livePaymentConfig?.upiQrUrl
+    );
+    const cleanUtr = paymentUtr.trim();
+
+    if (hasLiveUpiOrLink && !cleanUtr) {
+      toast({
+        title: 'UTR / Payment Reference डालें',
+        description: 'कृपया पेमेंट करने के बाद अपना UTR या Transaction Reference ID दर्ज करें।',
+        variant: 'destructive',
+      });
+      return;
+    }
+
     setIsSubmitting(true);
+    const nowIso = new Date().toISOString();
+    const txnRef = cleanUtr || `TRN_${Date.now().toString(36).toUpperCase()}`;
+
     try {
-      if (db && activeCandidateDocId && authUser?.uid === activeCandidateDocId) {
-        await setDoc(
-          doc(db, 'candidates', activeCandidateDocId),
-          {
-            feePaid: true,
-            trainingFeeAmount,
-            paymentMethod,
-            feePaidAt: new Date().toISOString(),
-          },
-          { merge: true }
-        );
+      if (db && authUser) {
+        if (activeCandidateDocId && authUser.uid === activeCandidateDocId) {
+          await setDoc(
+            doc(db, 'candidates', activeCandidateDocId),
+            {
+              feePaid: true,
+              trainingFeeAmount,
+              paymentMethod: gwLabel,
+              paymentTransactionId: txnRef,
+              feePaidAt: nowIso,
+            },
+            { merge: true }
+          );
+        }
+
+        // Write live financial transaction record visible immediately in Admin > Payments
+        await addDoc(collection(db, 'transactions'), {
+          userId: authUser.uid,
+          userName: form.getValues('fullName') || authUser.displayName || authUser.email || 'Applicant',
+          type: 'training_fee',
+          title: `Training Fee • ${selectedJob?.title || 'Job Onboarding'}`,
+          amount: trainingFeeAmount,
+          gateway: gwLabel,
+          utrNumber: txnRef,
+          transactionId: txnRef,
+          jobId,
+          status: 'Success',
+          createdAt: nowIso,
+        });
       }
 
       if (typeof window !== 'undefined') {
@@ -667,7 +905,7 @@ function ApplyFormContent() {
       window.scrollTo({ top: 0, behavior: 'smooth' });
       toast({
         title: 'ट्रेनिंग फीस पेमेंट सफल!',
-        description: 'ट्रेनिंग मॉड्यूल अब खुल गए हैं। सभी 4 मॉड्यूल पूरा करें।',
+        description: 'पेमेंट लाइव सेव हो गया है — अब सभी ट्रेनिंग मॉड्यूल खुल गए हैं।',
       });
     } catch (err) {
       console.error('Training fee payment update error:', err);
@@ -830,94 +1068,160 @@ function ApplyFormContent() {
 
   const meta = getStepMeta(currentStep);
 
+  if (authLoading) {
+    return (
+      <div className="min-h-[100dvh] w-full bg-gradient-to-br from-sky-50 via-white to-indigo-50 text-slate-900 flex flex-col items-center justify-center gap-4">
+        <div className="w-16 h-16 rounded-3xl bg-gradient-to-br from-sky-500 to-indigo-600 flex items-center justify-center shadow-xl border-2 border-white">
+          <Loader2 className="h-8 w-8 animate-spin text-white" />
+        </div>
+        <p className="text-xs font-black uppercase tracking-widest text-sky-800">Loading Full-Screen Application...</p>
+      </div>
+    );
+  }
+
+  if (!authUser) {
+    return (
+      <div className="min-h-[100dvh] w-full bg-gradient-to-br from-sky-50 via-white to-indigo-50 text-slate-900 flex items-center justify-center p-6">
+        <div className="w-full max-w-lg rounded-[36px] box-3d-sky p-8 sm:p-10 text-center space-y-6">
+          <div className="h-16 w-16 rounded-2xl bg-gradient-to-br from-sky-500 to-indigo-600 border-2 border-white text-white flex items-center justify-center mx-auto shadow-lg">
+            <ShieldCheck className="h-8 w-8" />
+          </div>
+          <div className="space-y-2">
+            <h1 className="text-2xl sm:text-3xl font-black uppercase tracking-tight text-slate-950">अकाउंट लॉगिन ज़रूरी है</h1>
+            <p className="text-sm sm:text-base font-bold text-slate-700 leading-relaxed">
+              जॉब अप्लाई करने और अपना डैशबोर्ड ओपन करने के लिए पहले नया अकाउंट बनाएं (Sign Up) या लॉगिन (Login) करें।
+            </p>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
+            <Link
+              href="/signup"
+              className="w-full h-13 rounded-2xl btn-3d-primary text-white font-black uppercase text-xs tracking-wider flex items-center justify-center transition"
+            >
+              नया अकाउंट बनाएं (Sign Up)
+            </Link>
+            <Link
+              href="/login"
+              className="w-full h-13 rounded-2xl bg-white hover:bg-sky-50 border-2 border-sky-300 text-sky-900 font-black uppercase text-xs tracking-wider flex items-center justify-center transition shadow-sm"
+            >
+              लॉगिन करें (Sign In)
+            </Link>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <div className="min-h-[100dvh] w-full overflow-x-hidden bg-[#060911] text-white flex flex-col font-sans antialiased">
-      <header className="sticky top-0 z-50 bg-slate-950/95 backdrop-blur-md border-b border-slate-800/90 px-3 sm:px-6 py-3 shadow-2xl">
-        <div className="max-w-[1440px] mx-auto flex items-center justify-between gap-2 sm:gap-3">
-          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
-            <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-gradient-to-br from-blue-500 to-indigo-700 flex items-center justify-center text-white shadow-lg border border-blue-400/40 shrink-0">
-              <Zap className="w-4 h-4" />
+    <div className="min-h-[100dvh] w-full overflow-x-hidden bg-gradient-to-br from-sky-50 via-white to-indigo-50 text-slate-900 flex flex-col font-sans antialiased">
+      {/* Full-Screen Bright Light 3D Top Bar */}
+      <header className="sticky top-0 z-50 bg-white/95 backdrop-blur-md border-b-2 border-sky-200 px-4 sm:px-8 py-3.5 shadow-md">
+        <div className="max-w-7xl mx-auto flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <Link
+              href="/apply"
+              className="w-10 h-10 rounded-xl bg-sky-100 hover:bg-sky-200 border-2 border-sky-200 flex items-center justify-center text-sky-800 shrink-0 transition"
+              aria-label="Back to Jobs"
+            >
+              <ArrowLeft className="w-5 h-5" />
+            </Link>
+            <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-sky-500 via-blue-600 to-indigo-600 flex items-center justify-center text-white shadow-md border-2 border-white shrink-0">
+              <Zap className="w-5 h-5" />
             </div>
             <div className="min-w-0">
-              <div className="text-xs sm:text-sm font-black tracking-wide uppercase text-white italic-slant truncate">
-                SUPREME WORKER PORTAL <span className="text-blue-400 hidden sm:inline">• ONBOARDING</span>
+              <div className="text-sm sm:text-base font-black tracking-wide uppercase text-slate-950 truncate">
+                FULL-SCREEN JOB APPLICATION <span className="text-sky-600 hidden sm:inline">• JOBCONNECT PRO AI</span>
               </div>
-              <div className="text-[9px] sm:text-[10px] font-bold tracking-wider uppercase text-slate-400 truncate">
-                6-Step Job Application, Approval & Training
+              <div className="text-[11px] font-bold tracking-wider uppercase text-slate-600 truncate">
+                Step {currentStep} of 6 • User, Agent &amp; Vendor Recruitment Portal
               </div>
             </div>
           </div>
-          <button
-            onClick={quickDemoAutoFill}
-            className="btn-3d-emerald px-3 sm:px-4 py-2 rounded-xl text-white text-[10px] sm:text-xs font-black transition flex items-center gap-1.5 cursor-pointer shrink-0"
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            <span>Demo Fill</span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <Link
+              href="/candidate/dashboard"
+              className="hidden sm:inline-flex h-10 px-4 rounded-xl bg-indigo-50 hover:bg-indigo-100 border-2 border-indigo-200 text-indigo-800 text-xs font-black uppercase items-center gap-1.5"
+            >
+              My Dashboard
+            </Link>
+            <button
+              type="button"
+              onClick={quickDemoAutoFill}
+              className="btn-3d-emerald px-3.5 sm:px-4 py-2 rounded-xl text-white text-[11px] sm:text-xs font-black transition flex items-center gap-1.5 cursor-pointer shrink-0"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>Auto Fill</span>
+            </button>
+          </div>
         </div>
       </header>
 
-      <main className="flex-1 p-3 sm:p-6 lg:p-10 flex flex-col items-center justify-start gap-6 bg-[radial-gradient(ellipse_at_top,_#131D36_0%,_#060911_75%)]">
+      <main className="flex-1 w-full max-w-7xl mx-auto px-3 sm:px-6 lg:px-10 py-6 sm:py-8 flex flex-col gap-6">
+        {/* Selected Job Banner in Vibrant Light 3D */}
         {selectedJob && (
-          <div className="w-full max-w-4xl card-3d-dark rounded-3xl overflow-hidden border border-slate-800">
-            <div className="relative w-full h-48 sm:h-64 md:h-72 bg-slate-900">
-              <Image
-                src={selectedJob.posterUrl || selectedJob.photoUrl || selectedJob.bannerUrl || 'https://picsum.photos/seed/jobposter/1200/600'}
-                alt={selectedJob.title}
-                fill
-                className="object-cover"
-                unoptimized
-              />
-              <div className="absolute inset-0 bg-gradient-to-t from-slate-950 via-slate-950/50 to-transparent" />
-              <div className="absolute bottom-4 left-4 right-4 sm:bottom-6 sm:left-6 sm:right-6 space-y-1.5">
+          <div className="w-full box-3d-sky rounded-[28px] overflow-hidden">
+            <div className="grid grid-cols-1 md:grid-cols-12 items-center">
+              <div className="md:col-span-4 relative h-48 md:h-full min-h-[190px] bg-white">
+                {selectedJob.posterUrl || selectedJob.photoUrl || selectedJob.bannerUrl ? (
+                  <img
+                    src={selectedJob.posterUrl || selectedJob.photoUrl || selectedJob.bannerUrl}
+                    alt={selectedJob.title}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <div className="h-full w-full bg-gradient-to-br from-sky-200 via-indigo-100 to-emerald-100 flex flex-col items-center justify-center p-6 text-center gap-2">
+                    <Briefcase className="h-12 w-12 text-sky-700" />
+                    <span className="text-xs font-black uppercase tracking-wider text-sky-900">
+                      Official Job Poster
+                    </span>
+                  </div>
+                )}
+              </div>
+              <div className="md:col-span-8 p-5 sm:p-7 space-y-3">
                 <div className="flex flex-wrap items-center gap-2">
-                  <Badge className="bg-emerald-500 text-white border-none text-[9px] font-black uppercase tracking-widest">
+                  <Badge className="bg-emerald-600 text-white border-2 border-white text-[10px] font-black uppercase tracking-widest shadow-sm">
                     Applying Now
                   </Badge>
-                  <Badge className="bg-white/15 text-sky-200 border border-white/20 text-[9px] font-black uppercase tracking-widest">
+                  <Badge className="bg-white text-indigo-700 border-2 border-indigo-200 text-[10px] font-black uppercase tracking-widest">
                     {selectedJob.companyName}
                   </Badge>
                 </div>
-                <h2 className="text-xl sm:text-2xl md:text-3xl font-black uppercase tracking-tight text-white leading-tight">
+                <h2 className="text-2xl sm:text-3xl font-black uppercase tracking-tight text-slate-950 leading-tight">
                   {selectedJob.title}
                 </h2>
+                <div className="flex flex-wrap gap-3 pt-1">
+                  <span className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-white border-2 border-emerald-200 text-xs sm:text-sm font-black text-emerald-700">
+                    <IndianRupee className="h-4 w-4 shrink-0" />
+                    ₹{Number(selectedJob.salaryMin || 0).toLocaleString()} – ₹{Number(selectedJob.salaryMax || 0).toLocaleString()} / {selectedJob.salaryPeriod || 'Monthly'}
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-white border-2 border-sky-200 text-xs sm:text-sm font-black text-sky-800">
+                    <MapPin className="h-4 w-4 shrink-0" />
+                    {selectedJob.location}
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-white border-2 border-violet-200 text-xs sm:text-sm font-black text-violet-800">
+                    <Briefcase className="h-4 w-4 shrink-0" />
+                    {selectedJob.jobType}
+                  </span>
+                </div>
               </div>
-            </div>
-            <div className="p-4 sm:p-6 grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4 border-t border-slate-800 bg-slate-950/70">
-              <div className="flex items-center gap-2.5 text-xs sm:text-sm font-bold text-emerald-400">
-                <IndianRupee className="h-4 w-4 shrink-0" />
-                <span>
-                  ₹{Number(selectedJob.salaryMin || 0).toLocaleString()} – ₹{Number(selectedJob.salaryMax || 0).toLocaleString()} /{' '}
-                  {selectedJob.salaryPeriod || 'Monthly'}
-                </span>
-              </div>
-              <div className="flex items-center gap-2.5 text-xs sm:text-sm font-bold text-sky-300">
-                <MapPin className="h-4 w-4 shrink-0" />
-                <span className="truncate">{selectedJob.location}</span>
-              </div>
-              <div className="flex items-center gap-2.5 text-xs sm:text-sm font-bold text-slate-300">
-                <Briefcase className="h-4 w-4 shrink-0" />
-                <span className="truncate">{selectedJob.jobType}</span>
-              </div>
-              {selectedJob.description ? (
-                <p className="sm:col-span-3 text-xs sm:text-sm text-slate-300 leading-relaxed pt-2 border-t border-slate-800/80">
-                  {selectedJob.description}
-                </p>
-              ) : null}
             </div>
           </div>
         )}
 
-        <div className="w-full max-w-4xl card-3d-dark rounded-3xl sm:rounded-[30px] overflow-hidden">
-          <div className="bg-slate-900/90 border-b border-slate-800/90 px-4 sm:px-8 pt-5 sm:pt-6 pb-5">
-            <div className="flex items-center justify-center gap-2.5 mb-5 sm:mb-6">
-              <ShieldCheck className="w-5 h-5 sm:w-6 sm:h-6 text-blue-400 shrink-0" />
-              <h1 className="font-headline font-black text-base sm:text-xl tracking-wide uppercase italic-slant text-center">
-                SUPREME WORKER ENROLLMENT
+        {/* Full-Screen 3D Multi-Step Form Shell */}
+        <div className="w-full box-3d-global rounded-[32px] overflow-hidden">
+          {/* Bright Stepper Header */}
+          <div className="bg-gradient-to-r from-sky-50 via-white to-indigo-50 border-b-2 border-sky-200 px-4 sm:px-8 pt-6 pb-6">
+            <div className="flex items-center justify-center gap-2.5 mb-5">
+              <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-sky-500 to-indigo-600 flex items-center justify-center text-white shadow-md">
+                <ShieldCheck className="w-5 h-5" />
+              </div>
+              <h1 className="font-black text-lg sm:text-2xl tracking-tight uppercase text-slate-950 text-center">
+                JOB APPLICATION &amp; VERIFICATION FORM
               </h1>
             </div>
 
-            <div className="grid grid-cols-3 sm:grid-cols-6 gap-2.5 sm:gap-3 max-w-3xl mx-auto">
+            <div className="grid grid-cols-3 sm:grid-cols-6 gap-3 max-w-5xl mx-auto">
               {STEPS.map((s) => {
                 const Icon = s.icon;
                 const isDone =
@@ -934,20 +1238,20 @@ function ApplyFormContent() {
                   >
                     <div
                       className={cn(
-                        'w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center border transition',
+                        'w-11 h-11 sm:w-12 sm:h-12 rounded-2xl flex items-center justify-center border-2 transition',
                         isDone
-                          ? 'orb-3d-done border-emerald-300/60'
+                          ? 'orb-3d-done border-emerald-200 text-white'
                           : isActive
-                          ? 'orb-3d-active border-blue-300/60'
-                          : 'orb-3d-idle border-slate-800 text-slate-500'
+                          ? 'orb-3d-active border-sky-200 text-white'
+                          : 'orb-3d-idle'
                       )}
                     >
-                      {isDone ? <CheckCircle2 className="w-4 h-4 sm:w-5 sm:h-5 text-white" /> : <Icon className="w-4 h-4 sm:w-5 sm:h-5" />}
+                      {isDone ? <CheckCircle2 className="w-5 h-5 text-white" /> : <Icon className="w-5 h-5" />}
                     </div>
                     <span
                       className={cn(
-                        'text-[8px] sm:text-[9px] font-black tracking-wider uppercase text-center',
-                        isDone ? 'text-emerald-400' : isActive ? 'text-blue-400' : 'text-slate-500'
+                        'text-[10px] sm:text-xs font-black tracking-wide uppercase text-center',
+                        isDone ? 'text-emerald-700' : isActive ? 'text-sky-700' : 'text-slate-500'
                       )}
                     >
                       {s.name}
@@ -957,683 +1261,959 @@ function ApplyFormContent() {
               })}
             </div>
 
-            <div className="max-w-3xl mx-auto mt-4 h-1.5 bg-slate-950 rounded-full overflow-hidden border border-slate-800 shadow-inner">
+            <div className="max-w-5xl mx-auto mt-5 h-2.5 bg-sky-100 rounded-full overflow-hidden border border-sky-200">
               <div
-                className="h-full bg-gradient-to-r from-blue-500 via-indigo-500 to-emerald-400 transition-all duration-500"
+                className="h-full bg-gradient-to-r from-sky-500 via-indigo-500 to-emerald-500 transition-all duration-500 rounded-full"
                 style={{ width: `${(currentStep / 6) * 100}%` }}
               />
             </div>
           </div>
 
-          <div className="p-3.5 sm:p-6 md:p-10">
-            <div className="max-w-2xl mx-auto card-3d-inner-dark rounded-2xl overflow-hidden">
-              <div className="matrix-banner-3d px-4 sm:px-6 py-5 sm:py-6 text-center">
-                <div className="w-11 h-11 sm:w-12 sm:h-12 mx-auto mb-2.5 rounded-2xl bg-white/15 backdrop-blur-sm border border-white/30 flex items-center justify-center text-white shadow-lg">
-                  <meta.icon className="w-5 h-5 sm:w-6 sm:h-6" />
-                </div>
-                <h2 className="font-headline font-black text-lg sm:text-2xl uppercase tracking-wide italic-slant">
-                  {meta.title}
-                </h2>
-                <p className="text-[9px] sm:text-[10px] font-bold tracking-[0.2em] uppercase text-white/90 mt-1">
-                  {meta.subtitle}
-                </p>
+          <div className="p-4 sm:p-8 lg:p-10 bg-white">
+            {/* Step Banner */}
+            <div className="matrix-banner-3d px-6 py-6 rounded-[24px] text-center text-white mb-6">
+              <div className="w-12 h-12 mx-auto mb-2.5 rounded-2xl bg-white/20 backdrop-blur-sm border-2 border-white/50 flex items-center justify-center text-white shadow-lg">
+                <meta.icon className="w-6 h-6" />
               </div>
+              <h2 className="font-black text-xl sm:text-3xl uppercase tracking-wide">
+                {meta.title}
+              </h2>
+              <p className="text-xs font-bold tracking-[0.2em] uppercase text-sky-100 mt-1">
+                {meta.subtitle}
+              </p>
+            </div>
 
-              <div className="p-4 sm:p-6 md:p-8">
-                {/* STEP 1: IDENTITY */}
-                {currentStep === 1 && (
-                  <div className="space-y-6 animate-in slide-in-from-right-4 duration-500">
-                    <div className="flex flex-col sm:flex-row items-center gap-4 bg-slate-950/85 p-4 rounded-2xl border border-slate-800 shadow-inner">
-                      <div className="relative w-20 h-20 rounded-full bg-slate-800 border-2 border-blue-500/60 flex items-center justify-center overflow-hidden shrink-0 shadow-lg">
-                        {kycUrls.photoUrl ? (
-                          <Image src={kycUrls.photoUrl} alt="Preview" fill className="object-cover" unoptimized />
-                        ) : (
-                          <Camera className="w-7 h-7 text-blue-400" />
-                        )}
-                      </div>
-                      <div className="text-center sm:text-left flex-1">
-                        <div className="text-sm font-bold text-white">
-                          Live Worker Photograph <span className="text-rose-400">*</span>
-                        </div>
-                        <p className="text-xs text-slate-400 mt-0.5">पासपोर्ट साइज फोटो अपलोड करें (ID कार्ड के लिए)</p>
-                        <div className="mt-2.5 flex justify-center sm:justify-start gap-2.5">
-                          <input
-                            type="file"
-                            id="photo-up"
-                            className="hidden"
-                            accept="image/*"
-                            onChange={(e) => handlePhotoUpload(e, 'photoUrl')}
-                          />
-                          <button
-                            type="button"
-                            disabled={uploadingField === 'photoUrl'}
-                            onClick={() => document.getElementById('photo-up')?.click()}
-                            className="btn-3d-primary px-3.5 py-1.5 rounded-lg text-white text-xs font-bold flex items-center gap-1.5"
-                          >
-                            {uploadingField === 'photoUrl' ? (
-                              <>
-                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                <span>Uploading...</span>
-                              </>
-                            ) : (
-                              <span>{kycUrls.photoUrl ? 'Change Photo' : 'Upload Photo'}</span>
-                            )}
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                    <div className="grid sm:grid-cols-2 gap-4">
-                      <FormInput label="Full Name (पूरा नाम) *" name="fullName" placeholder="Rajesh Verma" form={form} />
-                      <FormInput label="Father's Name (पिता का नाम) *" name="fatherName" placeholder="Suresh Verma" form={form} />
-                      <FormInput label="Mother's Name (माता का नाम)" name="motherName" placeholder="Sunita Devi" form={form} />
-                      <FormInput label="Date of Birth (जन्म तिथि)" name="dob" type="date" placeholder="YYYY-MM-DD" form={form} />
-                      <FormSelect label="Gender (लिंग)" name="gender" options={['Male', 'Female', 'Other']} form={form} />
-                      <FormInput label="Mobile Number (मोबाइल नंबर) *" name="phone" placeholder="+91 98xxx xxxxx" form={form} />
-                      <FormInput label="Email ID (ईमेल) *" name="email" placeholder="name@domain.com" form={form} />
-                      <div className="space-y-1.5">
-                        <Label className="text-[11px] font-black uppercase tracking-wider text-slate-200 ml-1">Highest Qualification (शिक्षा)</Label>
-                        <Select value={form.watch('highestQual')} onValueChange={(v) => form.setValue('highestQual', v)}>
-                          <SelectTrigger className="input-3d-dark h-12 text-base font-bold text-white">
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent className="bg-slate-900 text-white font-bold border-slate-700">
-                            <SelectItem value="10th Pass" className="font-bold">10th Pass</SelectItem>
-                            <SelectItem value="12th Pass" className="font-bold">12th Pass</SelectItem>
-                            <SelectItem value="Graduate (B.A / B.Com / B.Sc)" className="font-bold">Graduate</SelectItem>
-                            <SelectItem value="Post Graduate" className="font-bold">Post Graduate</SelectItem>
-                          </SelectContent>
-                        </Select>
-                      </div>
-                    </div>
+            {/* Clear Validation Error Banner */}
+            {validationError && (
+              <div className="mb-6 p-4 sm:p-5 rounded-2xl bg-rose-50 border-2 border-rose-300 text-rose-900 flex items-start gap-3 shadow-sm">
+                <AlertCircle className="w-6 h-6 text-rose-600 shrink-0 mt-0.5" />
+                <div className="flex-1">
+                  <p className="text-xs font-black uppercase tracking-wider text-rose-700">Validation Error • कृपया सुधार करें</p>
+                  <p className="text-sm sm:text-base font-bold mt-0.5">{validationError}</p>
+                </div>
+                <button type="button" onClick={() => setValidationError(null)} className="text-rose-600 hover:text-rose-800 p-1">
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            )}
 
-                    {/* COMPLETE ADDRESS & LOCATION BLOCK */}
-                    <div className="bg-slate-950/85 p-4 sm:p-5 rounded-2xl border border-slate-800 space-y-4">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 text-xs font-black text-sky-400 uppercase tracking-widest">
-                          <MapPin className="w-4 h-4" /> <span>पूरा पता और लोकेशन (Complete Address &amp; Location) *</span>
-                        </div>
+            <div className="w-full">
+              {/* STEP 1: IDENTITY */}
+              {currentStep === 1 && (
+                <div className="space-y-8 animate-in slide-in-from-right-4 duration-300">
+                  <div className="flex flex-col sm:flex-row items-center gap-5 bg-gradient-to-r from-sky-50 via-blue-50 to-indigo-50 p-5 sm:p-6 rounded-[24px] border-2 border-sky-200 shadow-sm">
+                    <div className="relative w-24 h-24 rounded-3xl bg-white border-4 border-sky-300 flex items-center justify-center overflow-hidden shrink-0 shadow-md">
+                      {kycUrls.photoUrl ? (
+                        <Image src={kycUrls.photoUrl} alt="Preview" fill className="object-cover" unoptimized />
+                      ) : (
+                        <Camera className="w-9 h-9 text-sky-500" />
+                      )}
+                    </div>
+                    <div className="text-center sm:text-left flex-1">
+                      <div className="text-base sm:text-lg font-black text-slate-950">
+                        Live Passport Photograph (पासपोर्ट फोटो) <span className="text-rose-600">*</span>
+                      </div>
+                      <p className="text-xs sm:text-sm font-bold text-slate-600 mt-1">
+                        अपनी साफ पासपोर्ट साइज फोटो अपलोड करें (ID कार्ड और प्रोफाइल के लिए)
+                      </p>
+                      <div className="mt-3 flex justify-center sm:justify-start gap-2.5">
+                        <input
+                          type="file"
+                          id="photo-up"
+                          className="hidden"
+                          accept="image/*"
+                          onChange={(e) => handlePhotoUpload(e, 'photoUrl')}
+                        />
                         <button
                           type="button"
-                          onClick={handleDetectLocation}
-                          disabled={detectingLocation}
-                          className="btn-3d-emerald px-3 py-1.5 rounded-lg text-white text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 cursor-pointer"
+                          disabled={uploadingField === 'photoUrl'}
+                          onClick={() => document.getElementById('photo-up')?.click()}
+                          className="btn-3d-primary px-5 py-2.5 rounded-xl text-white text-xs sm:text-sm font-black flex items-center gap-2"
                         >
-                          {detectingLocation ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          {uploadingField === 'photoUrl' ? (
+                            <>
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                              <span>Uploading...</span>
+                            </>
                           ) : (
-                            <MapPin className="w-3.5 h-3.5" />
+                            <>
+                              <Upload className="w-4 h-4" />
+                              <span>{kycUrls.photoUrl ? 'Change Photo' : 'Upload Photo'}</span>
+                            </>
                           )}
-                          <span>{detectingLocation ? 'Detecting...' : 'Detect Live GPS'}</span>
                         </button>
                       </div>
-
-                      <div className="grid sm:grid-cols-2 gap-4">
-                        <FormInput
-                          label="Hometown / Where From (कहां से हैं) *"
-                          name="hometown"
-                          placeholder="e.g. Patna, Bihar"
-                          form={form}
-                        />
-                        <FormInput
-                          label="Live Location / GPS (करंट लोकेशन) *"
-                          name="gps"
-                          placeholder="Area name or click Detect Live GPS"
-                          form={form}
-                        />
-                      </div>
-
-                      <FormInput
-                        label="House No. / Street / Mohalla (मकान नंबर / गली / पूरा पता) *"
-                        name="address"
-                        placeholder="House No, Building, Street, Mohalla / Colony"
-                        form={form}
-                      />
-
-                      <div className="grid sm:grid-cols-2 gap-4">
-                        <FormInput
-                          label="Nearby Landmark (नजदीकी लैंडमार्क)"
-                          name="landmark"
-                          placeholder="Near Temple / School / Chowk"
-                          form={form}
-                        />
-                        <FormInput
-                          label="Village / City / Town (गांव / शहर) *"
-                          name="city"
-                          placeholder="City or Village Name"
-                          form={form}
-                        />
-                        <FormInput
-                          label="District (जिला) *"
-                          name="district"
-                          placeholder="District Name"
-                          form={form}
-                        />
-                        <FormInput
-                          label="State (राज्य) *"
-                          name="state"
-                          placeholder="e.g. Bihar, Maharashtra, UP"
-                          form={form}
-                        />
-                        <FormInput
-                          label="PIN Code (पिन कोड) *"
-                          name="pincode"
-                          placeholder="e.g. 800001"
-                          form={form}
-                        />
-                      </div>
-                    </div>
-
-                    <div className="flex justify-end pt-4">
-                      <button
-                        type="button"
-                        onClick={handleNext}
-                        className="btn-3d-primary px-8 py-3.5 rounded-xl text-white text-xs font-extrabold uppercase tracking-widest flex items-center gap-2"
-                      >
-                        <span>Continue to Job Info</span> <ChevronRight className="w-4 h-4" />
-                      </button>
                     </div>
                   </div>
-                )}
 
-                {/* STEP 2: JOB & HARDWARE INFO */}
-                {currentStep === 2 && (
-                  <div className="space-y-6 animate-in slide-in-from-right-4 duration-500">
-                    <div className="bg-slate-950/80 p-5 rounded-2xl border border-slate-800 space-y-4">
-                      <div className="flex items-center gap-2 text-xs font-black text-blue-400 uppercase tracking-widest">
-                        <Bike className="w-4 h-4" /> <span>Vehicle Details (कौन सी व्हीकल है) *</span>
-                      </div>
-                      <div className="grid sm:grid-cols-3 gap-3">
-                        <FormSelect
-                          label="Vehicle Type (गाड़ी का प्रकार)"
-                          name="vehicleType"
-                          options={['Motorcycle / Bike', 'Scooter / Activa', 'Electric', 'Car', 'Auto / Tempo', 'Cycle', 'No Vehicle']}
-                          form={form}
-                        />
-                        <FormInput label="Vehicle Model (मॉडल)" name="vehicleModel" placeholder="e.g. Hero Splendor" form={form} />
-                        <FormInput label="Reg Number (गाड़ी नंबर)" name="vehicleReg" placeholder="MH 01 XX 0000" form={form} />
-                      </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+                    <FormInput label="Full Name (पूरा नाम) *" name="fullName" placeholder="e.g. Rajesh Verma" form={form} />
+                    <FormInput label="Father's Name (पिता का नाम) *" name="fatherName" placeholder="e.g. Suresh Verma" form={form} />
+                    <FormInput label="Mother's Name (माता का नाम)" name="motherName" placeholder="e.g. Sunita Devi" form={form} />
+                    <FormInput label="Date of Birth (जन्म तिथि)" name="dob" type="date" placeholder="YYYY-MM-DD" form={form} />
+                    <FormSelect label="Gender (लिंग)" name="gender" options={['Male', 'Female', 'Other']} form={form} />
+                    <FormInput label="Mobile Number (मोबाइल नंबर) *" name="phone" placeholder="+91 98xxx xxxxx" form={form} />
+                    <FormInput label="Email Address (ईमेल पता) *" name="email" placeholder="name@domain.com" form={form} />
+                    <div className="space-y-1.5">
+                      <Label className="text-xs font-black uppercase tracking-wider text-slate-800 ml-1">
+                        Highest Qualification (शिक्षा)
+                      </Label>
+                      <Select value={form.watch('highestQual')} onValueChange={(v) => form.setValue('highestQual', v)}>
+                        <SelectTrigger className="input-3d-light h-14 text-base font-extrabold text-slate-900 rounded-2xl">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent className="bg-white text-slate-900 font-bold border-2 border-sky-200 rounded-2xl shadow-xl">
+                          <SelectItem value="10th Pass" className="font-bold">10th Pass</SelectItem>
+                          <SelectItem value="12th Pass" className="font-bold">12th Pass</SelectItem>
+                          <SelectItem value="Graduate (B.A / B.Com / B.Sc)" className="font-bold">Graduate</SelectItem>
+                          <SelectItem value="Post Graduate" className="font-bold">Post Graduate</SelectItem>
+                        </SelectContent>
+                      </Select>
                     </div>
-                    <div className="bg-slate-950/80 p-5 rounded-2xl border border-slate-800 space-y-4">
-                      <div className="flex items-center gap-2 text-xs font-black text-emerald-400 uppercase tracking-widest">
-                        <Smartphone className="w-4 h-4" /> <span>Mobile Device (मोबाइल जानकारी) *</span>
+                  </div>
+
+                  {/* COMPLETE ADDRESS & LOCATION BLOCK */}
+                  <div className="bg-gradient-to-br from-indigo-50/80 via-white to-sky-50/80 p-5 sm:p-7 rounded-[24px] border-2 border-indigo-200 space-y-5 shadow-sm">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-2 text-sm font-black text-indigo-800 uppercase tracking-wider">
+                        <MapPin className="w-5 h-5 text-indigo-600" />
+                        <span>पूरा पता और लोकेशन (Complete Address &amp; Location) *</span>
                       </div>
-                      <div className="grid sm:grid-cols-3 gap-3">
-                        <FormInput label="Mobile Brand" name="mobileBrand" placeholder="e.g. Samsung" form={form} />
-                        <FormInput label="Model Name" name="mobileModel" placeholder="e.g. Galaxy M34" form={form} />
-                        <FormSelect label="RAM" name="mobileRam" options={['4 GB', '6 GB', '8 GB', '12 GB']} form={form} />
-                      </div>
+                      <button
+                        type="button"
+                        onClick={handleDetectLocation}
+                        disabled={detectingLocation}
+                        className="btn-3d-emerald px-4 py-2 rounded-xl text-white text-xs font-black uppercase tracking-wider flex items-center gap-2 cursor-pointer"
+                      >
+                        {detectingLocation ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <MapPin className="w-4 h-4" />
+                        )}
+                        <span>{detectingLocation ? 'Detecting...' : 'Detect Live GPS'}</span>
+                      </button>
                     </div>
-                    <div className="bg-slate-950/80 p-5 rounded-2xl border border-slate-800 space-y-3">
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
                       <FormInput
-                        label="Extra Skills / Additional Details (अन्य जानकारी / हुनर)"
-                        name="extraSkills"
-                        placeholder="e.g. Field Sales, Delivery, Computer Knowledge, Languages..."
+                        label="Hometown / Where From (कहां से हैं) *"
+                        name="hometown"
+                        placeholder="e.g. Patna, Bihar"
+                        form={form}
+                      />
+                      <FormInput
+                        label="Live Location / GPS (करंट लोकेशन)"
+                        name="gps"
+                        placeholder="Area name or click Detect Live GPS"
                         form={form}
                       />
                     </div>
-                    <div className="flex justify-between pt-4">
-                      <button
-                        type="button"
-                        onClick={() => setCurrentStep(1)}
-                        className="px-5 py-2.5 rounded-xl bg-slate-800 text-slate-300 text-xs font-bold"
-                      >
-                        Back
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleNext}
-                        className="btn-3d-primary px-8 py-3.5 rounded-xl text-white text-xs font-extrabold uppercase tracking-wider flex items-center gap-2"
-                      >
-                        <span>Continue to Documents</span> <ChevronRight className="w-4 h-4" />
-                      </button>
+
+                    <FormInput
+                      label="House No. / Street / Mohalla (मकान नंबर / गली / पूरा पता) *"
+                      name="address"
+                      placeholder="House No, Building, Street, Mohalla / Colony"
+                      form={form}
+                    />
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+                      <FormInput label="Nearby Landmark (नजदीकी लैंडमार्क)" name="landmark" placeholder="Near School / Chowk" form={form} />
+                      <FormInput label="Village / City / Town (गांव / शहर) *" name="city" placeholder="City or Village Name" form={form} />
+                      <FormInput label="District (जिला) *" name="district" placeholder="District Name" form={form} />
+                      <FormInput label="State (राज्य) *" name="state" placeholder="e.g. Bihar, Maharashtra, UP" form={form} />
+                      <FormInput label="PIN Code (6-Digit पिन कोड) *" name="pincode" placeholder="e.g. 800001" form={form} />
                     </div>
                   </div>
-                )}
 
-                {/* STEP 3: FULL DOCUMENTS & JOB PROOF (SENT TO ADMIN FOR APPROVAL) */}
-                {currentStep === 3 && (
-                  <div className="space-y-6 animate-in slide-in-from-right-4 duration-500">
-                    {/* Document ID Numbers */}
-                    <div className="bg-slate-950/85 p-4 sm:p-5 rounded-2xl border border-slate-800 space-y-4">
-                      <div className="text-xs font-black uppercase tracking-widest text-blue-400 flex items-center gap-2">
-                        <FileText className="w-4 h-4" /> <span>डॉक्यूमेंट डिटेल्स (Aadhaar, PAN & Certificate) *</span>
-                      </div>
-                      <div className="grid sm:grid-cols-2 gap-4">
-                        <FormInput
-                          label="आधार कार्ड नंबर (Aadhaar Number) *"
-                          name="aadharNumber"
-                          placeholder="XXXX XXXX XXXX"
-                          form={form}
-                        />
-                        <FormInput
-                          label="पैन कार्ड नंबर (PAN Number) *"
-                          name="panNumber"
-                          placeholder="ABCDE1234F"
-                          form={form}
-                        />
-                      </div>
-                      <div className="grid sm:grid-cols-2 gap-4 pt-1">
-                        <DocUp
-                          label="आधार कार्ड फ्रंट (Aadhaar Front) *"
-                          field="aadharFrontUrl"
-                          url={kycUrls.aadharFrontUrl}
-                          uploading={uploadingField === 'aadharFrontUrl'}
-                          onUp={handlePhotoUpload}
-                        />
-                        <DocUp
-                          label="आधार कार्ड बैक (Aadhaar Back)"
-                          field="aadharBackUrl"
-                          url={kycUrls.aadharBackUrl}
-                          uploading={uploadingField === 'aadharBackUrl'}
-                          onUp={handlePhotoUpload}
-                        />
-                        <DocUp
-                          label="पैन कार्ड (PAN Card) *"
-                          field="panUrl"
-                          url={kycUrls.panUrl}
-                          uploading={uploadingField === 'panUrl'}
-                          onUp={handlePhotoUpload}
-                        />
-                        <DocUp
-                          label="सर्टिफिकेट (Education / Skill Cert) *"
-                          field="schoolCert"
-                          url={kycUrls.schoolCert}
-                          uploading={uploadingField === 'schoolCert'}
-                          onUp={handlePhotoUpload}
-                        />
-                      </div>
+                  <div className="flex justify-end pt-2">
+                    <button
+                      type="button"
+                      onClick={handleNext}
+                      className="btn-3d-primary px-10 py-4 rounded-2xl text-white text-sm font-black uppercase tracking-widest flex items-center gap-2"
+                    >
+                      <span>Continue to Job Info</span> <ChevronRight className="w-5 h-5" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* STEP 2: JOB & HARDWARE INFO */}
+              {currentStep === 2 && (
+                <div className="space-y-6 animate-in slide-in-from-right-4 duration-300">
+                  <div className="bg-sky-50/80 p-6 rounded-[24px] border-2 border-sky-200 space-y-5">
+                    <div className="flex items-center gap-2 text-sm font-black text-sky-800 uppercase tracking-wider">
+                      <Bike className="w-5 h-5 text-sky-600" /> <span>Vehicle Details (गाड़ी की जानकारी) *</span>
                     </div>
-
-                    {/* Job Proof & Work Experience Details */}
-                    <div className="bg-slate-950/85 p-4 sm:p-5 rounded-2xl border border-slate-800 space-y-4">
-                      <div className="text-xs font-black uppercase tracking-widest text-emerald-400 flex items-center gap-2">
-                        <Building2 className="w-4 h-4" /> <span>जॉब प्रूफ और अनुभव (Work Experience & Job Proof) *</span>
-                      </div>
-                      <div className="grid sm:grid-cols-2 gap-4">
-                        <FormInput
-                          label="कौन सी कंपनी में जॉब किया है? (Company Name) *"
-                          name="previousCompany"
-                          placeholder="e.g. Flipkart / Swiggy / Fresher"
-                          form={form}
-                        />
-                        <FormInput
-                          label="कितने दिन से जॉब किया हुआ है? (Experience) *"
-                          name="jobExperienceDuration"
-                          placeholder="e.g. 6 Months / 180 Days / 2 Years"
-                          form={form}
-                        />
-                      </div>
-                      <FormInput
-                        label="पिछली जॉब का पद / काम (Role / Designation)"
-                        name="previousJobRole"
-                        placeholder="e.g. Field Executive / Sales / Delivery Partner"
+                    <div className="grid sm:grid-cols-3 gap-4">
+                      <FormSelect
+                        label="Vehicle Type (गाड़ी का प्रकार)"
+                        name="vehicleType"
+                        options={['Motorcycle / Bike', 'Scooter / Activa', 'Electric', 'Car', 'Auto / Tempo', 'Cycle', 'No Vehicle']}
                         form={form}
+                      />
+                      <FormInput label="Vehicle Model (मॉडल)" name="vehicleModel" placeholder="e.g. Hero Splendor" form={form} />
+                      <FormInput label="Reg Number (गाड़ी नंबर)" name="vehicleReg" placeholder="MH 01 XX 0000" form={form} />
+                    </div>
+                  </div>
+
+                  <div className="bg-emerald-50/80 p-6 rounded-[24px] border-2 border-emerald-200 space-y-5">
+                    <div className="flex items-center gap-2 text-sm font-black text-emerald-800 uppercase tracking-wider">
+                      <Smartphone className="w-5 h-5 text-emerald-600" /> <span>Mobile Device (मोबाइल जानकारी) *</span>
+                    </div>
+                    <div className="grid sm:grid-cols-3 gap-4">
+                      <FormInput label="Mobile Brand" name="mobileBrand" placeholder="e.g. Samsung" form={form} />
+                      <FormInput label="Model Name" name="mobileModel" placeholder="e.g. Galaxy M34" form={form} />
+                      <FormSelect label="RAM" name="mobileRam" options={['4 GB', '6 GB', '8 GB', '12 GB']} form={form} />
+                    </div>
+                  </div>
+
+                  <div className="bg-violet-50/80 p-6 rounded-[24px] border-2 border-violet-200 space-y-3">
+                    <FormInput
+                      label="Extra Skills / Additional Details (अन्य जानकारी / हुनर)"
+                      name="extraSkills"
+                      placeholder="e.g. Field Sales, Delivery, Computer Knowledge, Languages..."
+                      form={form}
+                    />
+                  </div>
+
+                  <div className="flex flex-col-reverse sm:flex-row justify-between gap-3 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setCurrentStep(1)}
+                      className="px-7 py-3.5 rounded-2xl bg-slate-100 hover:bg-slate-200 border-2 border-slate-300 text-slate-900 text-xs font-black uppercase tracking-wider"
+                    >
+                      ← Back
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleNext}
+                      className="btn-3d-primary px-10 py-4 rounded-2xl text-white text-sm font-black uppercase tracking-wider flex items-center justify-center gap-2"
+                    >
+                      <span>Continue to KYC &amp; Documents</span> <ChevronRight className="w-5 h-5" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* STEP 3: FULL DOCUMENTS & JOB PROOF */}
+              {currentStep === 3 && (
+                <div className="space-y-6 animate-in slide-in-from-right-4 duration-300">
+                  <div className="bg-sky-50/80 p-6 sm:p-7 rounded-[24px] border-2 border-sky-200 space-y-5">
+                    <div className="text-sm font-black uppercase tracking-wider text-sky-900 flex items-center gap-2">
+                      <FileText className="w-5 h-5 text-sky-600" />
+                      <span>KYC &amp; Document Upload (आधार, पैन और सर्टिफिकेट) *</span>
+                    </div>
+                    <div className="grid sm:grid-cols-2 gap-5">
+                      <FormInput label="आधार कार्ड नंबर (12-Digit Aadhaar) *" name="aadharNumber" placeholder="XXXX XXXX XXXX" form={form} />
+                      <FormInput label="पैन कार्ड नंबर (PAN Number) *" name="panNumber" placeholder="ABCDE1234F" form={form} />
+                    </div>
+                    <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4 pt-2">
+                      <DocUp
+                        label="आधार कार्ड फ्रंट (Aadhaar Front) *"
+                        field="aadharFrontUrl"
+                        url={kycUrls.aadharFrontUrl}
+                        uploading={uploadingField === 'aadharFrontUrl'}
+                        onUp={handlePhotoUpload}
                       />
                       <DocUp
-                        label="जॉब प्रूफ अपलोड करें (Offer Letter / ID Card / Salary Slip)"
-                        field="jobProofUrl"
-                        url={kycUrls.jobProofUrl}
-                        uploading={uploadingField === 'jobProofUrl'}
+                        label="आधार कार्ड बैक (Aadhaar Back)"
+                        field="aadharBackUrl"
+                        url={kycUrls.aadharBackUrl}
+                        uploading={uploadingField === 'aadharBackUrl'}
+                        onUp={handlePhotoUpload}
+                      />
+                      <DocUp
+                        label="पैन कार्ड (PAN Card) *"
+                        field="panUrl"
+                        url={kycUrls.panUrl}
+                        uploading={uploadingField === 'panUrl'}
+                        onUp={handlePhotoUpload}
+                      />
+                      <DocUp
+                        label="शिक्षा / स्किल सर्टिफिकेट (Cert)"
+                        field="schoolCert"
+                        url={kycUrls.schoolCert}
+                        uploading={uploadingField === 'schoolCert'}
                         onUp={handlePhotoUpload}
                       />
                     </div>
+                  </div>
 
-                    <div className="bg-slate-950/85 p-4 rounded-2xl border border-slate-800 flex items-start gap-3">
-                      <Landmark className="w-5 h-5 text-blue-400 shrink-0 mt-0.5" />
-                      <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
-                        बैंक अकाउंट की जानकारी यहां नहीं देनी है — ट्रेनिंग और वेरिफिकेशन पूरा होने के बाद आप अपने{' '}
-                        <span className="text-white font-bold">User Dashboard</span> में बैंक अकाउंट जोड़ सकते हैं।
-                      </p>
+                  <div className="bg-emerald-50/80 p-6 sm:p-7 rounded-[24px] border-2 border-emerald-200 space-y-5">
+                    <div className="text-sm font-black uppercase tracking-wider text-emerald-900 flex items-center gap-2">
+                      <Building2 className="w-5 h-5 text-emerald-600" />
+                      <span>जॉब प्रूफ और अनुभव (Work Experience &amp; Job Proof)</span>
                     </div>
+                    <div className="grid sm:grid-cols-3 gap-4">
+                      <FormInput label="कंपनी का नाम (Company Name)" name="previousCompany" placeholder="e.g. Flipkart / Fresher" form={form} />
+                      <FormInput label="अनुभव (Experience)" name="jobExperienceDuration" placeholder="e.g. 6 Months / 1 Year" form={form} />
+                      <FormInput label="पिछला पद (Role / Designation)" name="previousJobRole" placeholder="e.g. Field Executive" form={form} />
+                    </div>
+                    <DocUp
+                      label="जॉब प्रूफ अपलोड करें (Offer Letter / ID Card / Salary Slip)"
+                      field="jobProofUrl"
+                      url={kycUrls.jobProofUrl}
+                      uploading={uploadingField === 'jobProofUrl'}
+                      onUp={handlePhotoUpload}
+                    />
+                  </div>
 
-                    <div className="flex flex-col-reverse sm:flex-row justify-between gap-3 pt-2">
+                  <div className="bg-amber-50 p-5 rounded-2xl border-2 border-amber-200 flex items-start gap-3">
+                    <Landmark className="w-6 h-6 text-amber-600 shrink-0 mt-0.5" />
+                    <p className="text-xs sm:text-sm font-bold text-amber-950 leading-relaxed">
+                      बैंक अकाउंट की जानकारी यहां नहीं देनी है — आवेदन और ट्रेनिंग पूरी होने के बाद आप अपने{' '}
+                      <span className="underline font-black">Dashboard</span> में बैंक अकाउंट सुरक्षित जोड़ सकते हैं। सभी KYC दस्तावेज़ Google Cloud Storage में सुरक्षित रहते हैं।
+                    </p>
+                  </div>
+
+                  <div className="flex flex-col-reverse sm:flex-row justify-between gap-3 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setCurrentStep(2)}
+                      className="px-7 py-3.5 rounded-2xl bg-slate-100 hover:bg-slate-200 border-2 border-slate-300 text-slate-900 text-xs font-black uppercase tracking-wider"
+                    >
+                      ← Back
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSubmitting}
+                      onClick={handleNext}
+                      className="btn-3d-emerald px-8 sm:px-10 py-4 rounded-2xl text-white text-sm font-black uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      {isSubmitting ? (
+                        <>
+                          <Loader2 className="w-5 h-5 animate-spin" />
+                          <span>Submitting Application...</span>
+                        </>
+                      ) : (
+                        <>
+                          <CheckCircle2 className="w-5 h-5" />
+                          <span>Submit Application for Approval</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* STEP 4: SUCCESS CONFIRMATION WITH APPLICATION ID + ADMIN APPROVAL / TRAINING FEE */}
+              {currentStep === 4 && (
+                <div className="space-y-6 animate-in fade-in duration-300">
+                  {/* Prominent Bright Success Banner with Copyable Application ID */}
+                  <div className="box-3d-emerald rounded-[28px] p-6 sm:p-8 flex flex-col md:flex-row md:items-center justify-between gap-5">
+                    <div className="flex items-start gap-4">
+                      <div className="w-14 h-14 rounded-2xl bg-emerald-600 text-white flex items-center justify-center shadow-lg shrink-0 border-2 border-white">
+                        <CheckCircle2 className="w-8 h-8" />
+                      </div>
+                      <div className="space-y-1">
+                        <Badge className="bg-emerald-600 text-white border-none font-black uppercase text-[10px] tracking-widest">
+                          APPLICATION SUBMITTED SUCCESSFULLY
+                        </Badge>
+                        <h3 className="text-xl sm:text-2xl font-black text-emerald-950">
+                          आपका आवेदन सफलतापूर्वक जमा हो गया है!
+                        </h3>
+                        <p className="text-xs sm:text-sm font-bold text-slate-700">
+                          नीचे दिया गया आपका Application ID सुरक्षित रखें।
+                        </p>
+                      </div>
+                    </div>
+                    <div className="bg-white rounded-2xl border-2 border-emerald-300 p-4 flex items-center justify-between gap-4 shadow-sm min-w-[260px]">
+                      <div>
+                        <p className="text-[10px] font-black uppercase tracking-wider text-slate-500">Application ID</p>
+                        <p className="text-base sm:text-lg font-mono font-black text-emerald-700">
+                          {activeApplicationId || workerId}
+                        </p>
+                      </div>
                       <button
                         type="button"
-                        onClick={() => setCurrentStep(2)}
-                        className="px-5 py-3 rounded-xl bg-slate-800 text-slate-300 text-xs font-bold"
+                        onClick={copyApplicationId}
+                        className="h-10 px-3.5 rounded-xl bg-emerald-100 hover:bg-emerald-200 text-emerald-800 font-black text-xs flex items-center gap-1.5"
                       >
-                        Back
+                        {copiedAppId ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+                        <span>{copiedAppId ? 'Copied' : 'Copy'}</span>
                       </button>
+                    </div>
+                  </div>
+
+                  {adminRejected ? (
+                    <div className="box-3d-rose rounded-[28px] p-8 text-center space-y-5">
+                      <div className="w-16 h-16 mx-auto rounded-2xl bg-rose-600 text-white flex items-center justify-center shadow-lg">
+                        <AlertCircle className="w-9 h-9" />
+                      </div>
+                      <div className="space-y-2">
+                        <Badge className="bg-rose-600 text-white font-black uppercase text-[10px] tracking-widest">
+                          DOCUMENTS REJECTED BY ADMIN
+                        </Badge>
+                        <h3 className="text-2xl font-black text-rose-950">आपके डॉक्यूमेंट रिजेक्ट हो गए हैं</h3>
+                        <p className="text-sm font-bold text-slate-700 max-w-md mx-auto">
+                          कृपया अपने आधार कार्ड, पैन कार्ड, सर्टिफिकेट और जॉब प्रूफ सही से दोबारा अपलोड करके सबमिट करें।
+                        </p>
+                      </div>
                       <button
                         type="button"
+                        onClick={resetActiveApplication}
+                        className="btn-3d-primary px-8 py-4 rounded-2xl text-white text-xs font-black uppercase tracking-widest"
+                      >
+                        Re-Upload Documents
+                      </button>
+                    </div>
+                  ) : !adminApproved ? (
+                    <div className="rounded-[28px] p-6 sm:p-10 text-center space-y-6 bg-gradient-to-br from-sky-100 via-blue-50 to-pink-100 border-2 border-sky-200/90 shadow-[0_14px_34px_-10px_rgba(56,189,248,0.28),0_7px_0_0_rgba(147,197,253,0.45),inset_0_2px_4px_rgba(255,255,255,0.95)]">
+                      {(() => {
+                        const remainingMs = Math.max(0, autoApproveRemainingMs ?? AUTO_APPROVAL_DELAY_MS);
+                        const totalSec = Math.ceil(remainingMs / 1000);
+                        const minsNum = Math.floor(totalSec / 60);
+                        const secsNum = totalSec % 60;
+                        const mins = String(minsNum).padStart(2, '0');
+                        const secs = String(secsNum).padStart(2, '0');
+
+                        const elapsedMs = Math.max(0, AUTO_APPROVAL_DELAY_MS - remainingMs);
+                        const progressRatio = Math.min(1, Math.max(0, elapsedMs / AUTO_APPROVAL_DELAY_MS));
+                        const progressPct = Math.round(progressRatio * 100);
+
+                        const radius = 104;
+                        const circumference = 2 * Math.PI * radius;
+                        const dashOffset = circumference * (1 - progressRatio);
+
+                        // Live sweeping hands: second hand ticks 6 deg clockwise every second; minute hand sweeps 360 deg over 30 mins
+                        const elapsedTotalSec = Math.floor(elapsedMs / 1000);
+                        const secondHandDeg = elapsedTotalSec * 6;
+                        const minuteHandDeg = progressRatio * 360;
+
+                        return (
+                          <div className="flex flex-col items-center gap-4">
+                            {/* BIG LIVE TICKING 3D CLOCK & CIRCULAR METER */}
+                            <div className="relative w-64 h-64 sm:w-72 sm:h-72 mx-auto rounded-full bg-gradient-to-br from-white via-sky-50 to-pink-100 p-3 shadow-[0_14px_34px_-8px_rgba(56,189,248,0.35),0_8px_0_0_rgba(186,230,253,0.65),inset_0_2px_6px_rgba(255,255,255,0.95)] border-4 border-white flex items-center justify-center">
+                              <svg
+                                viewBox="0 0 240 240"
+                                className="w-full h-full drop-shadow-sm"
+                                role="img"
+                                aria-label={`Auto approval live clock meter ${mins}:${secs} remaining`}
+                              >
+                                <defs>
+                                  <linearGradient id="approvalMeterGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                                    <stop offset="0%" stopColor="#0284c7" />
+                                    <stop offset="50%" stopColor="#6366f1" />
+                                    <stop offset="100%" stopColor="#ec4899" />
+                                  </linearGradient>
+                                  <radialGradient id="clockFaceGrad" cx="50%" cy="35%" r="65%">
+                                    <stop offset="0%" stopColor="#ffffff" />
+                                    <stop offset="100%" stopColor="#f0f9ff" />
+                                  </radialGradient>
+                                </defs>
+
+                                {/* Clock Face Background */}
+                                <circle cx="120" cy="120" r="108" fill="url(#clockFaceGrad)" stroke="#bae6fd" strokeWidth="3" />
+
+                                {/* Outer Meter Track */}
+                                <circle
+                                  cx="120"
+                                  cy="120"
+                                  r={radius}
+                                  fill="none"
+                                  stroke="#e0f2fe"
+                                  strokeWidth="12"
+                                />
+
+                                {/* Live Filling Progress Meter Arc */}
+                                <circle
+                                  cx="120"
+                                  cy="120"
+                                  r={radius}
+                                  fill="none"
+                                  stroke="url(#approvalMeterGrad)"
+                                  strokeWidth="12"
+                                  strokeLinecap="round"
+                                  strokeDasharray={circumference}
+                                  strokeDashoffset={dashOffset}
+                                  transform="rotate(-90 120 120)"
+                                  style={{ transition: 'stroke-dashoffset 0.6s ease-out' }}
+                                />
+
+                                {/* 60 Minute/Second Dial Tick Marks */}
+                                {Array.from({ length: 60 }).map((_, idx) => {
+                                  const isMajor = idx % 5 === 0;
+                                  const angle = idx * 6;
+                                  return (
+                                    <line
+                                      key={idx}
+                                      x1="120"
+                                      y1={isMajor ? '24' : '27'}
+                                      x2="120"
+                                      y2={isMajor ? '35' : '32'}
+                                      stroke={isMajor ? '#0284c7' : '#cbd5e1'}
+                                      strokeWidth={isMajor ? '3' : '1.5'}
+                                      strokeLinecap="round"
+                                      transform={`rotate(${angle} 120 120)`}
+                                    />
+                                  );
+                                })}
+
+                                {/* Dial Numerals 12, 3, 6, 9 */}
+                                <text x="120" y="51" textAnchor="middle" className="fill-slate-800 text-[15px] font-black">12</text>
+                                <text x="193" y="125" textAnchor="middle" className="fill-slate-800 text-[15px] font-black">3</text>
+                                <text x="120" y="199" textAnchor="middle" className="fill-slate-800 text-[15px] font-black">6</text>
+                                <text x="47" y="125" textAnchor="middle" className="fill-slate-800 text-[15px] font-black">9</text>
+
+                                {/* Progress Hand (30-min sweep) */}
+                                <line
+                                  x1="120"
+                                  y1="120"
+                                  x2="120"
+                                  y2="62"
+                                  stroke="#1e3a8a"
+                                  strokeWidth="6"
+                                  strokeLinecap="round"
+                                  transform={`rotate(${minuteHandDeg} 120 120)`}
+                                  style={{ transition: 'transform 0.6s ease-out' }}
+                                />
+
+                                {/* Live Running Second Hand */}
+                                <g
+                                  transform={`rotate(${secondHandDeg} 120 120)`}
+                                  style={{ transition: 'transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1)' }}
+                                >
+                                  <line
+                                    x1="120"
+                                    y1="138"
+                                    x2="120"
+                                    y2="40"
+                                    stroke="#ec4899"
+                                    strokeWidth="3.2"
+                                    strokeLinecap="round"
+                                  />
+                                  <circle cx="120" cy="40" r="3.5" fill="#ec4899" />
+                                </g>
+
+                                {/* Center Pivot Cap */}
+                                <circle cx="120" cy="120" r="8" fill="#0f172a" stroke="#ffffff" strokeWidth="3" />
+                              </svg>
+
+                              {/* Bold Digital Countdown Meter Overlay */}
+                              <div className="absolute bottom-7 left-1/2 -translate-x-1/2 bg-white/95 border-2 border-sky-300 rounded-2xl px-4 py-1.5 shadow-md">
+                                <p className="text-xl sm:text-2xl font-mono font-black tracking-wider text-sky-700 tabular-nums leading-none">
+                                  {mins}:{secs}
+                                </p>
+                              </div>
+                            </div>
+
+                            {/* Live Horizontal Meter Progress Readout */}
+                            <div className="w-full max-w-md bg-white/90 rounded-2xl border-2 border-sky-200 p-4 shadow-sm space-y-2">
+                              <div className="flex items-center justify-between text-xs font-black">
+                                <span className="text-sky-800 uppercase tracking-wider">Auto-Approval Live Meter</span>
+                                <span className="text-pink-600 font-mono tabular-nums">{progressPct}% Complete</span>
+                              </div>
+                              <div className="h-3.5 w-full rounded-full bg-sky-100 overflow-hidden border border-sky-200">
+                                <div
+                                  className="h-full rounded-full bg-gradient-to-r from-sky-500 via-blue-500 to-pink-500 transition-all duration-700"
+                                  style={{ width: `${Math.max(4, progressPct)}%` }}
+                                />
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })()}
+                      <div className="space-y-2">
+                        <Badge className="bg-gradient-to-r from-sky-600 to-pink-500 text-white font-black uppercase text-[10px] tracking-widest border-none shadow-sm">
+                          SENT TO ADMIN • WAITING FOR APPROVAL
+                        </Badge>
+                        <h3 className="text-2xl sm:text-3xl font-black text-slate-900">
+                          एडमिन अप्रूवल का इंतजार है
+                        </h3>
+                        <p className="text-sm sm:text-base font-bold text-slate-700 mt-2 leading-relaxed max-w-xl mx-auto">
+                          आपके डॉक्यूमेंट और जॉब प्रूफ एडमिन के पास भेज दिए गए हैं। यदि एडमिन पहले अप्रूव न भी करें, तो{' '}
+                          <strong className="text-sky-700">30 मिनट बाद अपने आप अप्रूवल</strong> होकर ट्रेनिंग खुल जाएगी।
+                        </p>
+                        <div className="flex flex-wrap items-center justify-center gap-3 mt-4">
+                          <div className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-white border-2 border-sky-200 text-xs sm:text-sm font-mono font-black text-sky-800 shadow-sm">
+                            <span>Worker ID: {workerId}</span>
+                          </div>
+                          <div className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-white border-2 border-pink-200 text-xs sm:text-sm font-mono font-black text-pink-700 shadow-sm tabular-nums">
+                            <Clock className="w-4 h-4" />
+                            <span>
+                              ऑटो-अप्रूवल:{' '}
+                              {(() => {
+                                const totalSec = Math.ceil((autoApproveRemainingMs ?? AUTO_APPROVAL_DELAY_MS) / 1000);
+                                const mins = String(Math.floor(totalSec / 60)).padStart(2, '0');
+                                const secs = String(totalSec % 60).padStart(2, '0');
+                                return `${mins}:${secs}`;
+                              })()}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-center gap-3 max-w-xl mx-auto">
+                        <button
+                          type="button"
+                          onClick={handleCheckApproval}
+                          disabled={checkingApproval}
+                          className="btn-3d-primary flex-1 min-w-[220px] py-4 px-6 rounded-2xl text-white text-xs sm:text-sm font-black uppercase tracking-wider flex items-center justify-center gap-2"
+                        >
+                          {checkingApproval ? (
+                            <Loader2 className="animate-spin w-5 h-5" />
+                          ) : (
+                            <>
+                              <RefreshCw className="w-4 h-4" />
+                              <span>Check Approval Status</span>
+                            </>
+                          )}
+                        </button>
+                        <Link
+                          href="/candidate/training"
+                          className="btn-3d-violet px-6 py-4 rounded-2xl text-white text-xs sm:text-sm font-black uppercase tracking-wider flex items-center justify-center gap-2"
+                        >
+                          <PlayCircle className="w-4 h-4" />
+                          <span>Open Training Center</span>
+                        </Link>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={resetActiveApplication}
+                        className="text-xs font-black text-orange-800 hover:underline uppercase"
+                      >
+                        Edit Submitted Documents
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="space-y-6">
+                      <div className="flex items-center justify-center gap-2 bg-emerald-100 border-2 border-emerald-300 px-5 py-3.5 rounded-2xl text-emerald-900 text-sm font-black uppercase">
+                        <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
+                        <span>Admin Approved! अब ट्रेनिंग फीस पेमेंट पूरा करें</span>
+                      </div>
+
+                      <div className="box-3d-sky rounded-[28px] p-8 text-center space-y-3">
+                        <Badge className="bg-sky-600 text-white font-black uppercase text-[10px] tracking-widest">
+                          LIVE TRAINING FEE PAYMENT
+                        </Badge>
+                        <h3 className="text-5xl sm:text-6xl font-black text-slate-950">
+                          ₹{trainingFeeAmount.toLocaleString()}
+                        </h3>
+                        <p className="text-sm text-sky-900 font-bold">
+                          ट्रेनिंग फीस पेमेंट करते ही ट्रेनिंग मॉड्यूल तुरंत ओपन हो जाएंगे
+                        </p>
+                      </div>
+
+                      {/* Live Admin-Enabled Payment Gateways */}
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                        {activeLiveGateways.map((gw: any) => {
+                          const gwId = gw.id || gw.name;
+                          const isUpi = String(gwId).toLowerCase().includes('upi');
+                          return (
+                            <PayBtn
+                              key={gwId}
+                              icon={isUpi ? QrCode : CreditCard}
+                              label={gw.name || gwId}
+                              active={paymentMethod === gwId}
+                              onClick={() => setPaymentMethod(gwId)}
+                            />
+                          );
+                        })}
+                      </div>
+
+                      {/* Live UPI QR / Payment Link / UTR Confirmation Box */}
+                      {(() => {
+                        const liveUpi = selectedLiveGateway?.upiId || selectedJob?.upiId || livePaymentConfig?.upiId || '';
+                        const liveQr = selectedLiveGateway?.qrUrl || livePaymentConfig?.upiQrUrl || '';
+                        const liveMerchant =
+                          selectedLiveGateway?.merchantId || livePaymentConfig?.upiMerchantName || 'JobConnect Pro AI';
+                        const liveLink = selectedLiveGateway?.checkoutUrl || '';
+                        const liveInstr =
+                          selectedLiveGateway?.instructions || livePaymentConfig?.paymentInstructions || '';
+
+                        return (
+                          <div className="p-6 rounded-[24px] bg-gradient-to-br from-emerald-50 via-white to-sky-50 border-2 border-emerald-200 space-y-4">
+                            {(liveUpi || liveQr) && (
+                              <div className="flex flex-col sm:flex-row items-center gap-5">
+                                {liveQr && (
+                                  <img
+                                    src={liveQr}
+                                    alt="Official Payment QR"
+                                    referrerPolicy="no-referrer"
+                                    className="h-36 w-36 rounded-2xl object-contain bg-white p-2 border-2 border-emerald-200 shadow-sm shrink-0"
+                                  />
+                                )}
+                                <div className="space-y-2.5 flex-1 w-full">
+                                  <p className="text-xs font-black uppercase text-emerald-800">
+                                    Official Live UPI ({liveMerchant})
+                                  </p>
+                                  {liveUpi && (
+                                    <div className="flex items-center justify-between gap-2 p-3 rounded-xl bg-white border-2 border-emerald-200">
+                                      <span className="font-mono font-black text-sm text-slate-950 truncate">
+                                        {liveUpi}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={async () => {
+                                          try {
+                                            await navigator.clipboard.writeText(liveUpi);
+                                            setCopiedUpiId(true);
+                                            setTimeout(() => setCopiedUpiId(false), 2000);
+                                            toast({ title: 'UPI ID Copied!', description: liveUpi });
+                                          } catch {
+                                            toast({ title: 'UPI ID', description: liveUpi });
+                                          }
+                                        }}
+                                        className="px-3 py-1.5 rounded-lg bg-emerald-100 text-emerald-900 font-black text-xs flex items-center gap-1 cursor-pointer"
+                                      >
+                                        {copiedUpiId ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                                        <span>{copiedUpiId ? 'Copied' : 'Copy'}</span>
+                                      </button>
+                                    </div>
+                                  )}
+                                  {liveUpi && (
+                                    <a
+                                      href={`upi://pay?pa=${encodeURIComponent(liveUpi)}&pn=${encodeURIComponent(liveMerchant)}&am=${trainingFeeAmount}&cu=INR&tn=${encodeURIComponent('Training Fee')}`}
+                                      className="btn-3d-primary inline-flex items-center justify-center w-full py-2.5 px-4 rounded-xl text-white font-black text-xs uppercase"
+                                    >
+                                      Pay ₹{trainingFeeAmount.toLocaleString()} via UPI App
+                                    </a>
+                                  )}
+                                </div>
+                              </div>
+                            )}
+
+                            {liveLink && (
+                              <a
+                                href={liveLink}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="btn-3d-primary inline-flex items-center justify-center w-full py-3 px-4 rounded-xl text-white font-black text-xs uppercase"
+                              >
+                                Pay via {selectedLiveGateway?.name || 'Gateway'} Live Link →
+                              </a>
+                            )}
+
+                            {liveInstr && (
+                              <p className="text-xs font-bold text-slate-700 bg-white/80 p-3 rounded-xl border border-slate-200">
+                                {liveInstr}
+                              </p>
+                            )}
+
+                            <div className="space-y-1.5">
+                              <Label className="text-xs font-black uppercase text-slate-800">
+                                UTR / Transaction Reference ID {(liveUpi || liveQr || liveLink) ? '*' : '(Optional)'}
+                              </Label>
+                              <Input
+                                value={paymentUtr}
+                                onChange={(e) => setPaymentUtr(e.target.value)}
+                                placeholder="पेमेंट के बाद 12-अंकों का UTR / Ref Number लिखें"
+                                className="h-12 rounded-xl border-2 border-emerald-300 bg-white font-mono font-black text-slate-950"
+                              />
+                            </div>
+                          </div>
+                        );
+                      })()}
+
+                      <button
+                        type="button"
+                        onClick={handlePayTrainingFee}
                         disabled={isSubmitting}
-                        onClick={handleNext}
-                        className="btn-3d-crimson px-6 sm:px-8 py-3.5 rounded-xl text-white text-xs font-black uppercase tracking-widest flex items-center justify-center gap-2 cursor-pointer"
+                        className="btn-3d-emerald w-full py-4 px-6 rounded-2xl text-white text-sm font-black uppercase tracking-wider cursor-pointer"
                       >
                         {isSubmitting ? (
-                          <>
-                            <Loader2 className="w-4 h-4 animate-spin" />
-                            <span>Sending to Admin...</span>
-                          </>
+                          <Loader2 className="animate-spin h-5 w-5 mx-auto" />
                         ) : (
-                          <span>Submit Documents for Admin Approval</span>
+                          `ट्रेनिंग फीस कन्फर्म करें (₹${trainingFeeAmount.toLocaleString()}) & ट्रेनिंग खोलें`
                         )}
                       </button>
                     </div>
-                  </div>
-                )}
+                  )}
+                </div>
+              )}
 
-                {/* STEP 4: ADMIN APPROVAL WAITING -> TRAINING FEE PAYMENT (ट्रेनिंग फीस पेमेंट) */}
-                {currentStep === 4 && (
-                  <div className="space-y-6 animate-in fade-in duration-500">
-                    {adminRejected ? (
-                      <div className="bg-slate-950 rounded-2xl border border-rose-500/40 p-6 sm:p-10 text-center space-y-5 shadow-inner">
-                        <div className="w-16 h-16 mx-auto rounded-3xl bg-rose-500/15 border border-rose-400/40 flex items-center justify-center text-rose-400">
-                          <AlertCircle className="w-9 h-9" />
-                        </div>
-                        <div className="space-y-2">
-                          <Badge className="bg-rose-500/20 text-rose-300 font-black uppercase text-[10px] tracking-widest">
-                            DOCUMENTS REJECTED BY ADMIN
-                          </Badge>
-                          <h3 className="text-xl sm:text-2xl font-black">आपके डॉक्यूमेंट रिजेक्ट हो गए हैं</h3>
-                          <p className="text-xs sm:text-sm text-slate-400 max-w-sm mx-auto leading-relaxed">
-                            कृपया अपने आधार कार्ड, पैन कार्ड, सर्टिफिकेट और जॉब प्रूफ सही से दोबारा अपलोड करके सबमिट करें।
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={resetActiveApplication}
-                          className="btn-3d-primary w-full py-4 rounded-xl text-white text-xs font-black uppercase tracking-widest"
-                        >
-                          Re-Upload Documents
-                        </button>
-                      </div>
-                    ) : !adminApproved ? (
-                      <div className="bg-slate-950 rounded-2xl border border-amber-500/40 p-6 sm:p-10 text-center space-y-6 shadow-inner">
-                        <div className="w-20 h-20 mx-auto rounded-[32px] bg-amber-500/15 border border-amber-400/40 flex items-center justify-center text-amber-400 shadow-lg">
-                          <Clock className="w-10 h-10 animate-pulse" />
-                        </div>
-                        <div className="space-y-2">
-                          <Badge className="bg-amber-500/20 text-amber-300 font-black uppercase text-[10px] tracking-widest mb-2">
-                            SENT TO ADMIN • WAITING FOR APPROVAL
-                          </Badge>
-                          <h3 className="text-xl sm:text-2xl font-black italic-slant">
-                            एडमिन अप्रूवल का इंतजार है
-                          </h3>
-                          <p className="text-xs sm:text-sm font-bold text-slate-200 mt-3 leading-relaxed max-w-md mx-auto">
-                            आपके डॉक्यूमेंट और जॉब प्रूफ एडमिन के पास भेज दिए गए हैं। यदि एडमिन पहले अप्रूव न भी करें, तो{' '}
-                            <strong className="text-amber-300">30 मिनट बाद अपने आप अप्रूवल</strong> होकर{' '}
-                            <strong className="text-white">ट्रेनिंग फीस पेमेंट</strong> खुल जाएगा।
-                          </p>
-                          <div className="flex flex-wrap items-center justify-center gap-2 mt-3">
-                            <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-slate-900 border border-slate-700 text-xs font-mono font-bold text-sky-300">
-                              <span>Application ID: {workerId}</span>
-                            </div>
-                            <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-amber-500/15 border border-amber-400/40 text-xs font-mono font-black text-amber-300">
-                              <Clock className="w-3.5 h-3.5" />
-                              <span>
-                                ऑटो-अप्रूवल:{' '}
-                                {(() => {
-                                  const totalSec = Math.ceil((autoApproveRemainingMs ?? AUTO_APPROVAL_DELAY_MS) / 1000);
-                                  const mins = String(Math.floor(totalSec / 60)).padStart(2, '0');
-                                  const secs = String(totalSec % 60).padStart(2, '0');
-                                  return `${mins}:${secs}`;
-                                })()}
-                              </span>
-                            </div>
-                          </div>
-                        </div>
-                        <div className="space-y-3">
-                          <button
-                            type="button"
-                            onClick={handleCheckApproval}
-                            disabled={checkingApproval}
-                            className="btn-3d-primary w-full py-4 rounded-xl text-white text-xs font-black uppercase tracking-[0.2em] flex items-center justify-center gap-2"
-                          >
-                            {checkingApproval ? (
-                              <Loader2 className="animate-spin w-5 h-5" />
-                            ) : (
-                              <>
-                                <RefreshCw className="w-4 h-4" />
-                                <span>Check Admin Approval Status</span>
-                              </>
-                            )}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={resetActiveApplication}
-                            className="w-full py-2.5 text-[11px] font-bold text-slate-400 hover:text-white transition"
-                          >
-                            Edit Submitted Documents
-                          </button>
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="space-y-6">
-                        <div className="flex items-center justify-center gap-2 bg-emerald-500/15 border border-emerald-500/40 px-4 py-3 rounded-2xl text-emerald-300 text-xs font-black uppercase tracking-wider">
-                          <CheckCircle2 className="w-4 h-4 shrink-0" />
-                          <span>Admin Approved! अब ट्रेनिंग फीस पेमेंट पूरा करें</span>
-                        </div>
-
-                        <div className="bg-slate-950 rounded-2xl border border-slate-800 p-6 sm:p-10 text-center relative overflow-hidden shadow-inner">
-                          <Badge className="bg-blue-500/20 text-blue-300 border border-blue-400/30 font-black uppercase text-[10px] tracking-widest mb-3">
-                            पेमेंट ट्रेनिंग फीस पेमेंट
-                          </Badge>
-                          <p className="text-xs font-black text-slate-300 uppercase tracking-widest mb-2">
-                            TRAINING FEE PAYMENT • ट्रेनिंग फीस पेमेंट
-                          </p>
-                          <h3 className="text-5xl sm:text-6xl font-black text-white italic-slant">
-                            ₹{trainingFeeAmount.toLocaleString()}
-                          </h3>
-                          <p className="text-xs text-blue-400 font-bold mt-4">
-                            ट्रेनिंग फीस पेमेंट करते ही ट्रेनिंग मॉड्यूल तुरंत ओपन हो जाएंगे
-                          </p>
-                        </div>
-
-                        <div className="grid grid-cols-3 gap-3">
-                          <PayBtn icon={QrCode} label="UPI" active={paymentMethod === 'UPI'} onClick={() => setPaymentMethod('UPI')} />
-                          <PayBtn icon={CreditCard} label="Card" active={paymentMethod === 'CARD'} onClick={() => setPaymentMethod('CARD')} />
-                          <PayBtn icon={Landmark} label="NetBank" active={paymentMethod === 'NET'} onClick={() => setPaymentMethod('NET')} />
-                        </div>
-
-                        <button
-                          type="button"
-                          onClick={handlePayTrainingFee}
-                          disabled={isSubmitting}
-                          className="btn-3d-crimson w-full py-4 px-4 rounded-xl text-white text-xs sm:text-sm font-black uppercase tracking-[0.15em]"
-                        >
-                          {isSubmitting ? (
-                            <Loader2 className="animate-spin h-5 w-5 mx-auto" />
-                          ) : (
-                            `ट्रेनिंग फीस पेमेंट करें (₹${trainingFeeAmount.toLocaleString()}) & ट्रेनिंग खोलें`
-                          )}
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {/* STEP 5: MANDATORY VIDEO TRAINING */}
-                {currentStep === 5 && (
-                  <div className="space-y-6 animate-in slide-in-from-right-4 duration-500">
-                    <div className="flex flex-wrap justify-between items-center gap-2 bg-emerald-500/10 border border-emerald-500/40 px-4 sm:px-5 py-4 rounded-2xl">
-                      <div className="text-[10px] font-black text-emerald-300 uppercase tracking-widest">
-                        ✅ ट्रेनिंग फीस पेमेंट सफल • ट्रेनिंग ओपन हो गई है
-                      </div>
-                      <span className="text-xs font-black text-white bg-emerald-600 px-3 py-1 rounded-full">
-                        {watchedVideos.length} / 4 Done
-                      </span>
+              {/* STEP 5: MANDATORY VIDEO TRAINING */}
+              {currentStep === 5 && (
+                <div className="space-y-6 animate-in slide-in-from-right-4 duration-300">
+                  <div className="flex flex-wrap justify-between items-center gap-3 bg-emerald-50 border-2 border-emerald-300 px-5 py-4 rounded-2xl">
+                    <div className="text-xs sm:text-sm font-black text-emerald-900 uppercase">
+                      ✅ ट्रेनिंग फीस पेमेंट सफल • सभी ट्रेनिंग मॉड्यूल अनलॉक हो गए हैं
                     </div>
+                    <span className="text-xs font-black text-white bg-emerald-600 px-4 py-1.5 rounded-full shadow-sm">
+                      {watchedVideos.length} / 4 Done
+                    </span>
+                  </div>
 
-                    <div className="space-y-3.5">
-                      {TRAINING_MODULES.map((m, idx) => {
-                        const isUnlocked = idx === 0 || watchedVideos.includes(TRAINING_MODULES[idx - 1].id);
-                        const isDone = watchedVideos.includes(m.id);
-                        return (
-                          <div
-                            key={m.id}
-                            className={cn(
-                              'p-4 rounded-2xl border flex items-center justify-between gap-4 transition',
-                              isDone
-                                ? 'bg-emerald-950/40 border-emerald-500/50'
-                                : isUnlocked
-                                ? 'bg-slate-950 border-slate-700'
-                                : 'bg-slate-950/40 border-slate-800 opacity-60'
-                            )}
-                          >
-                            <div className="flex items-center gap-3 sm:gap-4 min-w-0">
-                              <div
-                                className={cn(
-                                  'w-10 h-10 rounded-xl flex items-center justify-center font-black text-xs shrink-0',
-                                  isDone ? 'orb-3d-done' : 'bg-blue-600/20 text-blue-400'
-                                )}
-                              >
-                                {isDone ? '✓' : `0${m.id}`}
-                              </div>
-                              <div className="min-w-0">
-                                <p className="text-xs sm:text-sm font-bold text-white leading-tight">{m.title}</p>
-                                <p className="text-[10px] text-slate-500 mt-1 uppercase tracking-widest">{m.duration}</p>
-                              </div>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => isUnlocked && setActiveVideoIdx(idx)}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    {TRAINING_MODULES.map((m, idx) => {
+                      const isUnlocked = idx === 0 || watchedVideos.includes(TRAINING_MODULES[idx - 1].id);
+                      const isDone = watchedVideos.includes(m.id);
+                      return (
+                        <div
+                          key={m.id}
+                          className={cn(
+                            'p-5 rounded-2xl border-2 flex items-center justify-between gap-4 transition shadow-sm',
+                            isDone
+                              ? 'bg-emerald-50 border-emerald-300'
+                              : isUnlocked
+                              ? 'bg-sky-50 border-sky-200'
+                              : 'bg-slate-50 border-slate-200 opacity-65'
+                          )}
+                        >
+                          <div className="flex items-center gap-3.5 min-w-0">
+                            <div
                               className={cn(
-                                'px-4 py-2 rounded-xl text-[10px] font-black uppercase transition shrink-0',
-                                isDone
-                                  ? 'bg-slate-800 text-emerald-400'
-                                  : isUnlocked
-                                  ? 'btn-3d-primary text-white'
-                                  : 'bg-slate-800 text-slate-600'
+                                'w-11 h-11 rounded-xl flex items-center justify-center font-black text-xs shrink-0',
+                                isDone ? 'orb-3d-done text-white' : 'bg-sky-600 text-white'
                               )}
                             >
-                              {isDone ? 'Rewatch' : 'Watch'}
-                            </button>
+                              {isDone ? '✓' : `0${m.id}`}
+                            </div>
+                            <div className="min-w-0">
+                              <p className="text-sm font-black text-slate-950 leading-tight">{m.title}</p>
+                              <p className="text-xs font-bold text-slate-600 mt-1 uppercase">{m.duration}</p>
+                            </div>
                           </div>
-                        );
-                      })}
-                    </div>
-
-                    <div
-                      className={cn(
-                        'bg-slate-950 p-5 sm:p-6 rounded-2xl border border-slate-800 space-y-4 transition',
-                        watchedVideos.length < 4 && 'opacity-50 pointer-events-none'
-                      )}
-                    >
-                      <div className="flex flex-wrap justify-between items-center gap-2">
-                        <Label className="text-amber-300 font-black">Training Declaration *</Label>
-                        <div className="flex flex-wrap gap-1.5">
-                          {['Done', 'Training Complete', 'ट्रेनिंग पूरा हो गया'].map((preset) => (
-                            <button
-                              key={preset}
-                              type="button"
-                              onClick={() => form.setValue('trainingDeclaration', preset, { shouldDirty: true })}
-                              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-bold text-emerald-300 transition cursor-pointer"
-                            >
-                              {preset}
-                            </button>
-                          ))}
+                          <button
+                            type="button"
+                            onClick={() => isUnlocked && setActiveVideoIdx(idx)}
+                            className={cn(
+                              'px-4 py-2.5 rounded-xl text-xs font-black uppercase transition shrink-0',
+                              isDone
+                                ? 'bg-emerald-600 text-white'
+                                : isUnlocked
+                                ? 'btn-3d-primary text-white'
+                                : 'bg-slate-200 text-slate-500'
+                            )}
+                          >
+                            {isDone ? 'Replay' : 'Watch'}
+                          </button>
                         </div>
-                      </div>
-                      <p className="text-xs font-bold text-slate-300 leading-relaxed">
-                        शॉर्ट में या पूरा लिखें (जैसे: <strong className="text-white">Done</strong>,{' '}
-                        <strong className="text-white">OK</strong>,{' '}
-                        <strong className="text-white">Complete</strong>, या{' '}
-                        <strong className="text-white">मैं ट्रेनिंग पूरा कर चुका हूं</strong>)
-                      </p>
-                      <Input
-                        {...form.register('trainingDeclaration')}
-                        placeholder="शॉर्ट में लिखें (जैसे: Done / OK / पूरा हो गया)..."
-                        className="input-3d-dark h-12 text-base font-bold text-white"
-                      />
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={finalizeEnrollment}
-                      disabled={isSubmitting || watchedVideos.length < 4}
-                      className="btn-3d-emerald w-full py-4 rounded-xl text-white text-xs sm:text-sm font-black uppercase tracking-[0.2em] flex items-center justify-center"
-                    >
-                      {isSubmitting ? (
-                        <Loader2 className="animate-spin h-6 w-6" />
-                      ) : (
-                        'Complete Training & Verify Dashboard'
-                      )}
-                    </button>
+                      );
+                    })}
                   </div>
-                )}
 
-                {/* STEP 6: VERIFIED & AUTO-OPEN DASHBOARD */}
-                {currentStep === 6 && (
-                  <div className="text-center space-y-8 animate-in zoom-in-95 duration-700 p-4 sm:p-8">
-                    <div className="w-20 h-20 mx-auto rounded-[32px] bg-emerald-100 text-emerald-600 flex items-center justify-center shadow-xl rotate-12">
-                      <BadgeCheck className="w-12 h-12" />
-                    </div>
-                    <div className="space-y-2">
-                      <Badge className="bg-emerald-500/20 text-emerald-400 border-none uppercase text-[10px] tracking-widest">
-                        VERIFIED • OPENING DASHBOARD
-                      </Badge>
-                      <h2 className="text-2xl sm:text-4xl font-black italic-slant">
-                        बधाई हो! आपका अकाउंट वेरीफाई हो गया है
-                      </h2>
-                      <p className="text-xs sm:text-sm text-slate-400">
-                        आपका यूजर डैशबोर्ड अपने आप खुल रहा है — वहां आप अपना बैंक अकाउंट भी जोड़ सकते हैं।
-                      </p>
-                    </div>
-                    <div className="bg-slate-950 rounded-[32px] border border-slate-800 p-6 sm:p-8 max-w-sm mx-auto text-left space-y-3 shadow-inner">
-                      <div className="flex justify-between text-xs">
-                        <span className="text-slate-500">Partner:</span>
-                        <span className="font-bold text-white uppercase">
-                          {form.getValues('fullName') || liveCandidate?.name || 'Verified Partner'}
-                        </span>
-                      </div>
-                      <div className="flex justify-between text-xs">
-                        <span className="text-slate-500">Worker ID:</span>
-                        <span className="font-mono font-bold text-blue-400">{workerId}</span>
-                      </div>
-                      <div className="flex justify-between text-xs">
-                        <span className="text-slate-500">Status:</span>
-                        <span className="font-bold text-emerald-400">Verified & Active</span>
+                  <div
+                    className={cn(
+                      'bg-violet-50 p-6 rounded-2xl border-2 border-violet-200 space-y-4 transition',
+                      watchedVideos.length < 4 && 'opacity-50 pointer-events-none'
+                    )}
+                  >
+                    <div className="flex flex-wrap justify-between items-center gap-2">
+                      <Label className="text-violet-950 font-black text-sm uppercase">Training Declaration *</Label>
+                      <div className="flex flex-wrap gap-2">
+                        {['Done', 'Training Complete', 'ट्रेनिंग पूरा हो गया'].map((preset) => (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() => form.setValue('trainingDeclaration', preset, { shouldDirty: true })}
+                            className="px-3 py-1.5 rounded-xl bg-white hover:bg-violet-100 border-2 border-violet-300 text-xs font-black text-violet-800 transition cursor-pointer"
+                          >
+                            {preset}
+                          </button>
+                        ))}
                       </div>
                     </div>
+                    <Input
+                      {...form.register('trainingDeclaration')}
+                      placeholder="शॉर्ट में लिखें (जैसे: Done / Complete / पूरा हो गया)..."
+                      className="input-3d-light h-14 text-base font-extrabold rounded-2xl"
+                    />
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={finalizeEnrollment}
+                    disabled={isSubmitting || watchedVideos.length < 4}
+                    className="btn-3d-emerald w-full py-4 rounded-2xl text-white text-sm font-black uppercase tracking-widest flex items-center justify-center"
+                  >
+                    {isSubmitting ? <Loader2 className="animate-spin h-6 w-6" /> : 'Complete Training & Open Dashboard'}
+                  </button>
+                </div>
+              )}
+
+              {/* STEP 6: VERIFIED & AUTO-OPEN DASHBOARD */}
+              {currentStep === 6 && (
+                <div className="text-center space-y-6 animate-in zoom-in-95 duration-500 p-4 sm:p-8">
+                  <div className="w-20 h-20 mx-auto rounded-3xl bg-gradient-to-br from-emerald-500 to-teal-600 text-white flex items-center justify-center shadow-xl border-2 border-white">
+                    <BadgeCheck className="w-12 h-12" />
+                  </div>
+                  <div className="space-y-2">
+                    <Badge className="bg-emerald-600 text-white border-none uppercase text-xs font-black tracking-widest px-4 py-1">
+                      VERIFIED • TRAINING COMPLETED
+                    </Badge>
+                    <h2 className="text-3xl sm:text-4xl font-black text-slate-950">
+                      बधाई हो! आपका अकाउंट वेरीफाई हो गया है
+                    </h2>
+                    <p className="text-sm sm:text-base font-bold text-slate-600">
+                      आप कभी भी Training Center में जाकर सभी ट्रेनिंग वीडियो दोबारा (Replay) देख सकते हैं।
+                    </p>
+                  </div>
+                  <div className="box-3d-emerald rounded-[28px] p-6 max-w-md mx-auto text-left space-y-3">
+                    <div className="flex justify-between text-sm">
+                      <span className="text-slate-600 font-bold">Partner Name:</span>
+                      <span className="font-black text-slate-950 uppercase">
+                        {form.getValues('fullName') || liveCandidate?.name || 'Verified Partner'}
+                      </span>
+                    </div>
+                    <div className="flex justify-between text-sm">
+                      <span className="text-slate-600 font-bold">Application ID:</span>
+                      <span className="font-mono font-black text-emerald-700">{activeApplicationId || workerId}</span>
+                    </div>
+                    <div className="flex justify-between text-sm">
+                      <span className="text-slate-600 font-bold">Worker ID:</span>
+                      <span className="font-mono font-black text-sky-700">{workerId}</span>
+                    </div>
+                    <div className="flex justify-between text-sm">
+                      <span className="text-slate-600 font-bold">Status:</span>
+                      <span className="font-black text-emerald-700">Verified &amp; Active</span>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-center gap-4 max-w-lg mx-auto">
                     <button
                       type="button"
                       onClick={() => router.push('/candidate/dashboard')}
-                      className="btn-3d-primary w-full py-4 sm:py-5 rounded-2xl text-white text-xs sm:text-sm font-black uppercase tracking-[0.3em] shadow-3xl"
+                      className="btn-3d-primary flex-1 min-w-[200px] py-4 px-6 rounded-2xl text-white text-sm font-black uppercase tracking-wider"
                     >
-                      OPEN USER DASHBOARD NOW
+                      Open My Dashboard
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => router.push('/candidate/training')}
+                      className="btn-3d-violet flex-1 min-w-[200px] py-4 px-6 rounded-2xl text-white text-sm font-black uppercase tracking-wider"
+                    >
+                      Training Center
                     </button>
                   </div>
-                )}
-              </div>
+                </div>
+              )}
             </div>
           </div>
         </div>
       </main>
 
       {activeVideoIdx !== null && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/90 backdrop-blur-sm animate-in fade-in duration-300">
-          <div className="card-3d-dark max-w-xl w-full rounded-3xl overflow-hidden border border-slate-700 text-white">
-            <div className="px-6 py-4 border-b border-slate-800 flex justify-between items-center bg-slate-950">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-200">
+          <div className="box-3d-global max-w-2xl w-full rounded-[32px] overflow-hidden text-slate-900">
+            <div className="px-6 py-4 border-b-2 border-sky-100 flex justify-between items-center bg-gradient-to-r from-sky-50 to-indigo-50">
               <div>
-                <p className="text-[10px] font-black text-blue-400 uppercase tracking-widest">
+                <p className="text-xs font-black text-sky-700 uppercase tracking-widest">
                   MODULE 0{activeVideoIdx + 1}
                 </p>
-                <h3 className="text-sm font-black text-white uppercase">{TRAINING_MODULES[activeVideoIdx].title}</h3>
+                <h3 className="text-base font-black text-slate-950 uppercase">{TRAINING_MODULES[activeVideoIdx].title}</h3>
               </div>
               <button
                 type="button"
                 onClick={() => setActiveVideoIdx(null)}
-                className="p-2 rounded-xl hover:bg-slate-800 transition-colors"
+                className="p-2 rounded-xl bg-white border border-slate-200 hover:bg-rose-50 transition-colors"
               >
-                <X className="w-5 h-5 text-slate-400" />
+                <X className="w-5 h-5 text-slate-700" />
               </button>
             </div>
-            <div className="p-6 space-y-6">
-              <div className="aspect-video bg-gradient-to-br from-indigo-950 to-slate-900 rounded-2xl flex flex-col items-center justify-center text-center p-8 border border-slate-800 shadow-inner">
+            <div className="p-6 space-y-6 bg-white">
+              <div className="aspect-video bg-gradient-to-br from-sky-100 via-indigo-50 to-emerald-50 rounded-2xl flex flex-col items-center justify-center text-center p-8 border-2 border-sky-200 shadow-inner">
                 <div className="w-16 h-16 rounded-full orb-3d-active flex items-center justify-center text-white mb-4">
                   <Play className="w-8 h-8 fill-current ml-1" />
                 </div>
-                <p className="text-xs text-slate-300 leading-relaxed max-w-xs">
+                <p className="text-sm font-bold text-slate-800 leading-relaxed max-w-md">
                   {TRAINING_MODULES[activeVideoIdx].desc}
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => handleVideoWatch(TRAINING_MODULES[activeVideoIdx].id)}
-                className="btn-3d-emerald w-full py-3.5 rounded-xl text-white text-xs font-black uppercase tracking-widest flex items-center justify-center gap-2"
+                className="btn-3d-emerald w-full py-4 rounded-2xl text-white text-sm font-black uppercase tracking-wider flex items-center justify-center gap-2"
               >
-                <CheckSquare className="w-4 h-4" />{' '}
+                <CheckSquare className="w-5 h-5" />
                 <span>मैंने यह वीडियो देख लिया है (Mark as Watched)</span>
               </button>
             </div>
@@ -1648,18 +2228,18 @@ function FormInput({ label, name, form, type = 'text', placeholder }: any) {
   const errorMessage = form?.formState?.errors?.[name]?.message;
   return (
     <div className="space-y-1.5">
-      <Label className="text-[11px] font-black uppercase tracking-wider text-slate-200 ml-1">{label}</Label>
+      <Label className="text-xs font-black uppercase tracking-wider text-slate-800 ml-1">{label}</Label>
       <Input
         {...form.register(name)}
         type={type}
         placeholder={placeholder}
         className={cn(
-          'h-12 input-3d-dark text-base font-bold tracking-wide text-white placeholder:text-slate-400',
-          errorMessage && 'ring-1 ring-rose-500'
+          'h-14 input-3d-light text-base font-extrabold tracking-wide rounded-2xl px-4',
+          errorMessage && 'ring-2 ring-rose-500'
         )}
       />
       {errorMessage ? (
-        <p className="text-[11px] font-bold text-rose-400 ml-1">{String(errorMessage)}</p>
+        <p className="text-xs font-bold text-rose-600 ml-1">{String(errorMessage)}</p>
       ) : null}
     </div>
   );
@@ -1668,12 +2248,12 @@ function FormInput({ label, name, form, type = 'text', placeholder }: any) {
 function FormSelect({ label, name, options, form }: any) {
   return (
     <div className="space-y-1.5">
-      <Label className="text-[11px] font-black uppercase tracking-wider text-slate-200 ml-1">{label}</Label>
+      <Label className="text-xs font-black uppercase tracking-wider text-slate-800 ml-1">{label}</Label>
       <Select value={form.watch(name)} onValueChange={(v) => form.setValue(name, v)}>
-        <SelectTrigger className="input-3d-dark h-12 text-base font-bold text-white">
+        <SelectTrigger className="input-3d-light h-14 text-base font-extrabold rounded-2xl px-4">
           <SelectValue />
         </SelectTrigger>
-        <SelectContent className="bg-slate-900 text-white font-bold border-slate-700">
+        <SelectContent className="bg-white text-slate-900 font-bold border-2 border-sky-200 rounded-2xl shadow-xl">
           {options.map((o: any) => (
             <SelectItem key={o} value={o} className="font-bold">
               {o}
@@ -1692,24 +2272,34 @@ function DocUp({ label, field, url, uploading, onUp }: any) {
     <div
       onClick={() => !uploading && inputRef.current?.click()}
       className={cn(
-        'p-4 bg-slate-950 border-2 border-dashed rounded-2xl flex flex-col items-center justify-center text-center gap-2 cursor-pointer transition relative overflow-hidden h-32',
-        url ? 'border-emerald-500/40' : 'border-slate-800 hover:border-blue-500/50'
+        'p-5 rounded-2xl border-2 border-dashed flex flex-col items-center justify-center text-center gap-2.5 cursor-pointer transition relative overflow-hidden h-40 shadow-sm',
+        url
+          ? 'bg-emerald-50 border-emerald-400'
+          : 'bg-white border-sky-300 hover:border-sky-500 hover:bg-sky-50/70'
       )}
     >
       {url ? (
         <>
-          {!isPdf && <Image src={url} alt={label} fill className="object-cover opacity-60" unoptimized />}
-          <CheckCircle2 className="w-6 h-6 text-emerald-400 relative z-10" />
-          <p className="text-[9px] font-black text-emerald-300 uppercase relative z-10 px-2">
-            {isPdf ? 'PDF Uploaded' : label}
+          {!isPdf && <Image src={url} alt={label} fill className="object-cover opacity-35" unoptimized />}
+          <div className="w-11 h-11 rounded-2xl bg-emerald-600 text-white flex items-center justify-center relative z-10 shadow-md">
+            <CheckCircle2 className="w-6 h-6" />
+          </div>
+          <p className="text-xs font-black text-emerald-950 uppercase relative z-10 px-2 bg-white/85 rounded-lg py-0.5">
+            {isPdf ? 'PDF Uploaded ✓' : `${label} ✓`}
           </p>
         </>
       ) : uploading ? (
-        <Loader2 className="w-6 h-6 animate-spin text-blue-400" />
+        <div className="flex flex-col items-center gap-2">
+          <Loader2 className="w-8 h-8 animate-spin text-sky-600" />
+          <p className="text-xs font-black text-sky-800 uppercase">Uploading...</p>
+        </div>
       ) : (
         <>
-          <Upload className="w-6 h-6 text-slate-600" />
-          <p className="text-[9px] font-black text-slate-400 uppercase px-2">{label}</p>
+          <div className="w-12 h-12 rounded-2xl bg-sky-100 text-sky-600 flex items-center justify-center border border-sky-200">
+            <Upload className="w-6 h-6" />
+          </div>
+          <p className="text-xs font-black text-slate-800 uppercase px-2 leading-snug">{label}</p>
+          <p className="text-[10px] font-bold text-slate-500">Click to Upload (JPG, PNG, PDF)</p>
         </>
       )}
       <input type="file" ref={inputRef} className="hidden" accept="image/*,.pdf" onChange={(e) => onUp(e, field)} />
@@ -1723,12 +2313,14 @@ function PayBtn({ icon: Icon, label, active = false, onClick }: any) {
       type="button"
       onClick={onClick}
       className={cn(
-        'p-3 rounded-xl border flex flex-col items-center gap-1 transition',
-        active ? 'bg-blue-600/20 border-blue-500 text-white' : 'bg-slate-950 border-slate-800 text-slate-500'
+        'p-4 rounded-2xl border-2 flex flex-col items-center gap-1.5 transition font-black',
+        active
+          ? 'bg-sky-100 border-sky-500 text-sky-900 shadow-md'
+          : 'bg-white border-slate-200 text-slate-600 hover:border-sky-300'
       )}
     >
-      <Icon className="w-5 h-5" />
-      <span className="text-[9px] font-black uppercase">{label}</span>
+      <Icon className="w-6 h-6" />
+      <span className="text-xs uppercase">{label}</span>
     </button>
   );
 }

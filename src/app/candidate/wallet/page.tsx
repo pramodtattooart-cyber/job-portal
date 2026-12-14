@@ -31,8 +31,8 @@ import { useToast } from '@/hooks/use-toast';
 import { format } from 'date-fns';
 import { cn } from '@/lib/utils';
 
-const FIRST_WITHDRAWAL_MIN = 20000;
-const REGULAR_WITHDRAWAL_MIN = 500;
+const DEFAULT_FIRST_WITHDRAWAL_MIN = 20000;
+const DEFAULT_REGULAR_WITHDRAWAL_MIN = 500;
 
 function getTimestampMs(val: any): number {
   if (!val) return 0;
@@ -84,6 +84,20 @@ export default function CandidateWalletPage() {
   );
   const { data: rawTransactions } = useCollection<any>(transactionsQuery);
 
+  // Live Admin Payment Rules (site_settings/payment_config)
+  const paymentConfigRef = useMemo(() => (db ? doc(db, 'site_settings', 'payment_config') : null), [db]);
+  const { data: paymentConfig } = useDoc<any>(paymentConfigRef);
+
+  const firstWithdrawMin = useMemo(() => {
+    const val = Number(paymentConfig?.firstWithdrawalMin);
+    return Number.isFinite(val) && val >= 0 ? val : DEFAULT_FIRST_WITHDRAWAL_MIN;
+  }, [paymentConfig]);
+
+  const regularWithdrawMin = useMemo(() => {
+    const val = Number(paymentConfig?.minWithdrawalAmount);
+    return Number.isFinite(val) && val > 0 ? val : DEFAULT_REGULAR_WITHDRAWAL_MIN;
+  }, [paymentConfig]);
+
   const [withdrawAmount, setWithdrawAmount] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isClient, setIsClient] = useState(false);
@@ -116,9 +130,9 @@ export default function CandidateWalletPage() {
     const processing = pendingPayouts.reduce((sum, p) => sum + Number(p.amount || 0), 0);
     const available = Math.max(0, rawBal - processing);
     const firstWithdraw = paidPayouts.length === 0;
-    const minAmt = firstWithdraw ? FIRST_WITHDRAWAL_MIN : REGULAR_WITHDRAWAL_MIN;
+    const minAmt = firstWithdraw ? firstWithdrawMin : regularWithdrawMin;
     const shortfall = Math.max(0, minAmt - available);
-    const progress = Math.min(100, Math.round((available / FIRST_WITHDRAWAL_MIN) * 100));
+    const progress = firstWithdrawMin > 0 ? Math.min(100, Math.round((available / firstWithdrawMin) * 100)) : 100;
 
     return {
       walletBalanceRaw: rawBal,
@@ -130,7 +144,7 @@ export default function CandidateWalletPage() {
       shortfallForFirst: shortfall,
       firstGoalProgress: progress,
     };
-  }, [profile, payouts]);
+  }, [profile, payouts, firstWithdrawMin, regularWithdrawMin]);
 
   // Compute Per Day, Weekly, Monthly Income & Full Ledger from live Firestore records
   const { dailyIncome, weeklyIncome, monthlyIncome, totalIncome, ledger } = useMemo(() => {
@@ -262,28 +276,28 @@ export default function CandidateWalletPage() {
       return;
     }
 
-    if (isFirstWithdrawal && availableBalance < FIRST_WITHDRAWAL_MIN) {
+    if (isFirstWithdrawal && availableBalance < firstWithdrawMin) {
       toast({
-        title: 'पहला विड्रॉल लॉक है (Min ₹20,000)',
-        description: `पहला पेमेंट ₹20,000 से कम होने पर विड्रॉल नहीं होगा। अभी ₹${shortfallForFirst.toLocaleString()} और चाहिए।`,
+        title: `पहला विड्रॉल लॉक है (Min ₹${firstWithdrawMin.toLocaleString()})`,
+        description: `पहला पेमेंट ₹${firstWithdrawMin.toLocaleString()} से कम होने पर विड्रॉल नहीं होगा। अभी ₹${shortfallForFirst.toLocaleString()} और चाहिए।`,
         variant: 'destructive',
       });
       return;
     }
 
-    if (isFirstWithdrawal && requestedAmt < FIRST_WITHDRAWAL_MIN) {
+    if (isFirstWithdrawal && requestedAmt < firstWithdrawMin) {
       toast({
-        title: 'पहला विड्रॉल कम से कम ₹20,000 होना चाहिए',
-        description: 'फर्स्ट पेमेंट ₹20,000 से कम होने पर विड्रॉल नहीं किया जा सकता।',
+        title: `पहला विड्रॉल कम से कम ₹${firstWithdrawMin.toLocaleString()} होना चाहिए`,
+        description: `फर्स्ट पेमेंट ₹${firstWithdrawMin.toLocaleString()} से कम होने पर विड्रॉल नहीं किया जा सकता।`,
         variant: 'destructive',
       });
       return;
     }
 
-    if (!isFirstWithdrawal && requestedAmt < REGULAR_WITHDRAWAL_MIN) {
+    if (!isFirstWithdrawal && requestedAmt < regularWithdrawMin) {
       toast({
         title: 'कम अमाउंट',
-        description: `कम से कम विड्रॉल अमाउंट ₹${REGULAR_WITHDRAWAL_MIN} है।`,
+        description: `कम से कम विड्रॉल अमाउंट ₹${regularWithdrawMin.toLocaleString()} है।`,
         variant: 'destructive',
       });
       return;
@@ -432,101 +446,101 @@ export default function CandidateWalletPage() {
       {/* MAIN WALLET BALANCE + WITHDRAWN / PROCESSING + WITHDRAW ACTION */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8">
         <div className="lg:col-span-5">
-          <Card className="border-none shadow-2xl rounded-[32px] sm:rounded-[40px] bg-[#0a0f1e] text-white overflow-hidden relative h-full">
+          <Card className="box-3d-sky rounded-[32px] sm:rounded-[40px] text-slate-900 overflow-hidden relative h-full">
             <div className="relative z-10 p-6 sm:p-8 lg:p-10 flex flex-col h-full gap-6">
               <div className="flex justify-between items-start">
-                <div className="bg-blue-600 p-3.5 rounded-2xl shadow-lg shadow-blue-600/30">
+                <div className="bg-gradient-to-br from-sky-500 to-blue-600 p-3.5 rounded-2xl shadow-lg border-2 border-white">
                   <Wallet className="h-7 w-7 text-white" />
                 </div>
-                <Badge className="bg-emerald-500 text-white border-none rounded-full px-4 py-1.5 font-black text-[10px] uppercase tracking-widest">
+                <Badge className="bg-emerald-500 text-white border-none rounded-full px-4 py-1.5 font-black text-[10px] uppercase tracking-widest shadow-sm">
                   Live Wallet
                 </Badge>
               </div>
 
               <div className="space-y-1.5">
-                <p className="text-[11px] font-black uppercase tracking-[0.25em] text-slate-400">
+                <p className="text-[11px] font-black uppercase tracking-[0.22em] text-sky-800">
                   Available Balance • उपलब्ध बैलेंस
                 </p>
-                <h3 className="text-4xl sm:text-5xl lg:text-6xl font-black tracking-tight text-white">
+                <h3 className="text-4xl sm:text-5xl lg:text-6xl font-black tracking-tight text-slate-950">
                   ₹ {availableBalance.toLocaleString()}
                 </h3>
-                <p className="text-xs font-bold text-slate-400">
-                  कुल कमाई (Total Income): <span className="text-emerald-400 font-black">₹ {totalIncome.toLocaleString()}</span>
+                <p className="text-xs font-bold text-slate-700">
+                  कुल कमाई (Total Income): <span className="text-emerald-700 font-black">₹ {totalIncome.toLocaleString()}</span>
                 </p>
               </div>
 
               {/* Withdrawn / Processing / Balance Summary Grid */}
-              <div className="grid grid-cols-3 gap-3 bg-white/5 border border-white/10 rounded-2xl p-4">
+              <div className="grid grid-cols-3 gap-3 bg-white/90 border-2 border-sky-200 rounded-2xl p-4 shadow-sm">
                 <div className="space-y-1">
-                  <p className="text-[10px] font-black uppercase text-slate-400 tracking-wider">Withdrawn</p>
-                  <p className="text-base sm:text-lg font-black text-emerald-400">
+                  <p className="text-[10px] font-black uppercase text-slate-600 tracking-wider">Withdrawn</p>
+                  <p className="text-base sm:text-lg font-black text-emerald-700">
                     ₹ {withdrawnTotal.toLocaleString()}
                   </p>
-                  <p className="text-[10px] font-bold text-slate-400">विड्रॉ हुआ</p>
+                  <p className="text-[10px] font-bold text-slate-500">विड्रॉ हुआ</p>
                 </div>
-                <div className="space-y-1 border-x border-white/10 px-2">
-                  <p className="text-[10px] font-black uppercase text-slate-400 tracking-wider">Processing</p>
-                  <p className="text-base sm:text-lg font-black text-amber-400">
+                <div className="space-y-1 border-x border-sky-200 px-2">
+                  <p className="text-[10px] font-black uppercase text-slate-600 tracking-wider">Processing</p>
+                  <p className="text-base sm:text-lg font-black text-amber-700">
                     ₹ {processingTotal.toLocaleString()}
                   </p>
                   <p className="text-[10px] font-bold text-slate-400">प्रोसेसिंग में</p>
                 </div>
                 <div className="space-y-1 pl-1">
-                  <p className="text-[10px] font-black uppercase text-slate-400 tracking-wider">Balance</p>
-                  <p className="text-base sm:text-lg font-black text-sky-400">
+                  <p className="text-[10px] font-black uppercase text-slate-600 tracking-wider">Balance</p>
+                  <p className="text-base sm:text-lg font-black text-sky-700">
                     ₹ {availableBalance.toLocaleString()}
                   </p>
-                  <p className="text-[10px] font-bold text-slate-400">बाकी बैलेंस</p>
+                  <p className="text-[10px] font-bold text-slate-500">बाकी बैलेंस</p>
                 </div>
               </div>
 
-              {/* First Payment ₹20,000 Minimum Rule Status */}
-              {isFirstWithdrawal && (
+              {/* Live First Payment Minimum Rule Status */}
+              {isFirstWithdrawal && firstWithdrawMin > 0 && (
                 <div
                   className={cn(
-                    'rounded-2xl p-4 border space-y-2.5',
-                    availableBalance < FIRST_WITHDRAWAL_MIN
-                      ? 'bg-amber-500/10 border-amber-400/40'
-                      : 'bg-emerald-500/10 border-emerald-400/40'
+                    'rounded-2xl p-4 border-2 space-y-2.5',
+                    availableBalance < firstWithdrawMin
+                      ? 'bg-amber-50 border-amber-300'
+                      : 'bg-emerald-50 border-emerald-300'
                   )}
                 >
                   <div className="flex items-start gap-2.5">
-                    {availableBalance < FIRST_WITHDRAWAL_MIN ? (
-                      <Lock className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+                    {availableBalance < firstWithdrawMin ? (
+                      <Lock className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
                     ) : (
-                      <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" />
+                      <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0 mt-0.5" />
                     )}
                     <div className="text-xs font-bold leading-snug">
-                      {availableBalance < FIRST_WITHDRAWAL_MIN ? (
+                      {availableBalance < firstWithdrawMin ? (
                         <>
-                          <p className="text-amber-300 font-black">
-                            पहला विड्रॉल ₹20,000 से कम होने पर नहीं होगा
+                          <p className="text-amber-900 font-black">
+                            पहला विड्रॉल ₹{firstWithdrawMin.toLocaleString()} से कम होने पर नहीं होगा
                           </p>
-                          <p className="text-slate-300 mt-1">
+                          <p className="text-slate-700 mt-1">
                             फर्स्ट पेमेंट अनलॉक करने के लिए अभी{' '}
-                            <span className="text-white font-black">₹ {shortfallForFirst.toLocaleString()}</span> और
+                            <span className="text-slate-950 font-black">₹ {shortfallForFirst.toLocaleString()}</span> और
                             कमाने होंगे।
                           </p>
                         </>
                       ) : (
-                        <p className="text-emerald-300 font-black">
-                          बधाई हो! आपका पहला ₹20,000+ विड्रॉल अनलॉक हो गया है।
+                        <p className="text-emerald-900 font-black">
+                          बधाई हो! आपका पहला ₹{firstWithdrawMin.toLocaleString()}+ विड्रॉल अनलॉक हो गया है।
                         </p>
                       )}
                     </div>
                   </div>
                   <div className="space-y-1">
-                    <div className="flex justify-between text-[10px] font-black uppercase text-slate-300">
+                    <div className="flex justify-between text-[10px] font-black uppercase text-slate-700">
                       <span>First Payout Goal</span>
                       <span>
-                        {firstGoalProgress}% • ₹{availableBalance.toLocaleString()} / ₹20,000
+                        {firstGoalProgress}% • ₹{availableBalance.toLocaleString()} / ₹{firstWithdrawMin.toLocaleString()}
                       </span>
                     </div>
-                    <div className="h-2 w-full bg-slate-800 rounded-full overflow-hidden">
+                    <div className="h-2.5 w-full bg-white rounded-full overflow-hidden border border-sky-200">
                       <div
                         className={cn(
                           'h-full rounded-full transition-all duration-700',
-                          availableBalance >= FIRST_WITHDRAWAL_MIN ? 'bg-emerald-500' : 'bg-amber-400'
+                          availableBalance >= firstWithdrawMin ? 'bg-emerald-500' : 'bg-amber-500'
                         )}
                         style={{ width: `${firstGoalProgress}%` }}
                       />
@@ -539,14 +553,14 @@ export default function CandidateWalletPage() {
               <div className="mt-auto space-y-3 pt-2">
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between">
-                    <Label className="text-[11px] font-black uppercase tracking-wider text-slate-300">
+                    <Label className="text-[11px] font-black uppercase tracking-wider text-slate-800">
                       Withdrawal Amount (Min ₹{minWithdrawalAmount.toLocaleString()})
                     </Label>
                     {availableBalance >= minWithdrawalAmount && (
                       <button
                         type="button"
                         onClick={() => setWithdrawAmount(String(availableBalance))}
-                        className="text-[11px] font-black text-sky-400 hover:text-sky-300 uppercase cursor-pointer"
+                        className="text-[11px] font-black text-sky-700 hover:text-sky-900 uppercase cursor-pointer"
                       >
                         Max ₹{availableBalance.toLocaleString()}
                       </button>
@@ -560,7 +574,7 @@ export default function CandidateWalletPage() {
                     onChange={(e) => setWithdrawAmount(e.target.value)}
                     placeholder={`₹ ${minWithdrawalAmount.toLocaleString()} या अधिक लिखें`}
                     disabled={availableBalance < minWithdrawalAmount}
-                    className="input-3d-dark h-12 text-base font-black text-white"
+                    className="h-12 rounded-2xl border-2 border-sky-300 bg-white text-base font-black text-slate-950"
                   />
                 </div>
 
@@ -570,8 +584,8 @@ export default function CandidateWalletPage() {
                   className={cn(
                     'w-full h-14 sm:h-16 font-black uppercase tracking-widest rounded-2xl text-sm sm:text-base transition-all active:scale-95',
                     availableBalance < minWithdrawalAmount
-                      ? 'bg-slate-800 text-slate-400 cursor-not-allowed'
-                      : 'bg-blue-600 hover:bg-blue-700 text-white shadow-2xl shadow-blue-600/30'
+                      ? 'bg-slate-200 text-slate-500 cursor-not-allowed'
+                      : 'btn-3d-primary text-white'
                   )}
                 >
                   {isSubmitting ? (
@@ -579,7 +593,9 @@ export default function CandidateWalletPage() {
                   ) : availableBalance < minWithdrawalAmount ? (
                     <span className="flex items-center gap-2">
                       <Lock className="h-4 w-4" />
-                      {isFirstWithdrawal ? 'Min ₹20,000 Required (1st Payout)' : `Min ₹${REGULAR_WITHDRAWAL_MIN} Required`}
+                      {isFirstWithdrawal
+                        ? `Min ₹${firstWithdrawMin.toLocaleString()} Required (1st Payout)`
+                        : `Min ₹${regularWithdrawMin.toLocaleString()} Required`}
                     </span>
                   ) : (
                     <span className="flex items-center gap-2">
@@ -589,8 +605,8 @@ export default function CandidateWalletPage() {
                 </Button>
 
                 {profile?.accountNumber && (
-                  <div className="flex items-center justify-center gap-2 text-[11px] font-bold text-slate-400">
-                    <Landmark className="h-3.5 w-3.5 text-emerald-400" />
+                  <div className="flex items-center justify-center gap-2 text-[11px] font-bold text-slate-700">
+                    <Landmark className="h-3.5 w-3.5 text-emerald-600" />
                     <span>
                       Linked Bank: {profile.bankName || 'Bank'} • ****{String(profile.accountNumber).slice(-4)}
                     </span>

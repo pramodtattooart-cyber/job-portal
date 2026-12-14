@@ -1,206 +1,766 @@
 'use client';
 
-import { useState, useEffect } from 'react';
-import { useFirestore, useCollection } from '@/firebase';
-import { collection, doc, updateDoc, query, where, getDocs } from 'firebase/firestore';
+import { useState, useEffect, useMemo } from 'react';
+import Link from 'next/link';
+import {
+  collection,
+  doc,
+  setDoc,
+  updateDoc,
+  addDoc,
+  getDoc,
+} from 'firebase/firestore';
+import { useFirestore, useUser, useStorage, useCollection, useDoc } from '@/firebase';
+import { uploadMediaFile } from '@/lib/upload-media';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { 
-  CreditCard, 
-  IndianRupee, 
-  CheckCircle2, 
-  Clock, 
-  Settings, 
-  Save,
-  TrendingUp,
-  Landmark,
-  Zap,
-  Download
-} from 'lucide-react';
-import { useToast } from '@/hooks/use-toast';
+import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
-import type { PayoutRecord } from '@/lib/types';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import {
+  IndianRupee,
+  Download,
+  CheckCircle2,
+  XCircle,
+  Clock,
+  CreditCard,
+  Loader2,
+  Percent,
+  Save,
+  QrCode,
+  Upload,
+  Zap,
+  ArrowRight,
+  Receipt,
+  Wallet,
+} from 'lucide-react';
+import { useToast } from '@/hooks/use-toast';
 import { format } from 'date-fns';
 import { cn } from '@/lib/utils';
 
 export default function AdminPaymentsPage() {
   const db = useFirestore();
-  const { data: payouts, loading: payoutsLoading } = useCollection<PayoutRecord>(db ? collection(db, 'payouts') : null);
+  const storage = useStorage();
+  const { user } = useUser();
   const { toast } = useToast();
 
-  const [commission, setCommission] = useState(10);
+  const payoutsRef = useMemo(() => (db ? collection(db, 'payouts') : null), [db]);
+  const { data: rawPayouts, loading: payoutsLoading } = useCollection<any>(payoutsRef);
 
-  const pendingPayouts = payouts?.filter(p => p.status === 'Requested' || p.status === 'Processing') || [];
-  const totalPaid = payouts?.filter(p => p.status === 'Paid').reduce((sum, p) => sum + p.amount, 0) || 0;
+  const txnsRef = useMemo(() => (db ? collection(db, 'transactions') : null), [db]);
+  const { data: rawTransactions, loading: txnsLoading } = useCollection<any>(txnsRef);
 
-  const handleProcessPayout = (id: string, candidateUid: string, amount: number) => {
+  const gatewaysRef = useMemo(() => (db ? collection(db, 'payment_gateways') : null), [db]);
+  const { data: liveGateways } = useCollection<any>(gatewaysRef);
+
+  const paymentConfigRef = useMemo(() => (db ? doc(db, 'site_settings', 'payment_config') : null), [db]);
+  const { data: livePaymentConfig } = useDoc<any>(paymentConfigRef);
+
+  const [commissionPercent, setCommissionPercent] = useState('10');
+  const [defaultTrainingFee, setDefaultTrainingFee] = useState('1000');
+  const [firstWithdrawalMin, setFirstWithdrawalMin] = useState('20000');
+  const [minWithdrawalAmount, setMinWithdrawalAmount] = useState('500');
+  const [upiId, setUpiId] = useState('');
+  const [upiMerchantName, setUpiMerchantName] = useState('JobConnect Pro AI');
+  const [upiQrUrl, setUpiQrUrl] = useState('');
+  const [paymentInstructions, setPaymentInstructions] = useState('');
+
+  const [savingConfig, setSavingConfig] = useState(false);
+  const [uploadingQr, setUploadingQr] = useState(false);
+  const [processingId, setProcessingId] = useState<string | null>(null);
+  const [togglingGw, setTogglingGw] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (livePaymentConfig) {
+      if (livePaymentConfig.commissionPercent !== undefined)
+        setCommissionPercent(String(livePaymentConfig.commissionPercent));
+      if (livePaymentConfig.defaultTrainingFee !== undefined)
+        setDefaultTrainingFee(String(livePaymentConfig.defaultTrainingFee));
+      if (livePaymentConfig.firstWithdrawalMin !== undefined)
+        setFirstWithdrawalMin(String(livePaymentConfig.firstWithdrawalMin));
+      if (livePaymentConfig.minWithdrawalAmount !== undefined)
+        setMinWithdrawalAmount(String(livePaymentConfig.minWithdrawalAmount));
+      if (livePaymentConfig.upiId !== undefined) setUpiId(livePaymentConfig.upiId || '');
+      if (livePaymentConfig.upiMerchantName !== undefined)
+        setUpiMerchantName(livePaymentConfig.upiMerchantName || 'JobConnect Pro AI');
+      if (livePaymentConfig.upiQrUrl !== undefined) setUpiQrUrl(livePaymentConfig.upiQrUrl || '');
+      if (livePaymentConfig.paymentInstructions !== undefined)
+        setPaymentInstructions(livePaymentConfig.paymentInstructions || '');
+    }
+  }, [livePaymentConfig]);
+
+  const payouts = useMemo(() => {
+    if (!rawPayouts) return [];
+    return [...rawPayouts].sort(
+      (a, b) => Date.parse(String(b.requestedAt || '')) - Date.parse(String(a.requestedAt || ''))
+    );
+  }, [rawPayouts]);
+
+  const transactions = useMemo(() => {
+    if (!rawTransactions) return [];
+    return [...rawTransactions].sort(
+      (a, b) => Date.parse(String(b.createdAt || '')) - Date.parse(String(a.createdAt || ''))
+    );
+  }, [rawTransactions]);
+
+  const stats = useMemo(() => {
+    const pendingList = payouts.filter((p) => ['Requested', 'Pending', 'Processing'].includes(p.status));
+    const paidList = payouts.filter((p) => ['Paid', 'Completed', 'Approved'].includes(p.status));
+
+    const totalPending = pendingList.reduce((acc, p) => acc + Number(p.amount || 0), 0);
+    const totalPaidOut = paidList.reduce((acc, p) => acc + Number(p.amount || 0), 0);
+
+    const totalRevenue = transactions
+      .filter((t) => {
+        const st = String(t.status || '').toLowerCase();
+        const tp = String(t.type || '').toLowerCase();
+        return ['success', 'paid', 'completed', 'verified'].includes(st) && tp !== 'payout';
+      })
+      .reduce((acc, t) => acc + Number(t.amount || 0), 0);
+
+    const activeGatewaysCount = (liveGateways || []).filter((g: any) => Boolean(g.enabled)).length;
+
+    return {
+      totalPending,
+      pendingCount: pendingList.length,
+      totalPaidOut,
+      paidCount: paidList.length,
+      totalRevenue,
+      txnCount: transactions.length,
+      activeGatewaysCount,
+    };
+  }, [payouts, transactions, liveGateways]);
+
+  const handleSavePaymentConfig = async () => {
     if (!db) return;
+    const comm = Math.max(0, Math.min(100, Number(commissionPercent) || 0));
+    const fee = Math.max(0, Number(defaultTrainingFee) || 0);
+    const firstMin = Math.max(0, Number(firstWithdrawalMin) || 0);
+    const regMin = Math.max(0, Number(minWithdrawalAmount) || 0);
 
-    // 1. Update Payout Record
-    updateDoc(doc(db, 'payouts', id), { 
-      status: 'Paid', 
-      processedAt: new Date().toISOString(),
-      transactionId: 'TXN_' + Math.random().toString(36).substr(2, 9).toUpperCase()
-    }).then(async () => {
-      // 2. Deduct from Candidate Wallet
-      const candidateRef = doc(db, 'candidates', candidateUid);
-      const snap = await getDocs(query(collection(db, 'candidates'), where('uid', '==', candidateUid)));
-      if (!snap.empty) {
-        const candidateData = snap.docs[0].data();
-        const currentBalance = candidateData.walletBalance || 0;
-        await updateDoc(doc(db, 'candidates', snap.docs[0].id), { walletBalance: currentBalance - amount });
+    setSavingConfig(true);
+    const nowIso = new Date().toISOString();
+    try {
+      await setDoc(
+        doc(db, 'site_settings', 'payment_config'),
+        {
+          commissionPercent: comm,
+          defaultTrainingFee: fee,
+          firstWithdrawalMin: firstMin,
+          minWithdrawalAmount: regMin,
+          upiEnabled: Boolean(upiId.trim() || upiQrUrl.trim()),
+          upiId: upiId.trim(),
+          upiMerchantName: upiMerchantName.trim() || 'JobConnect Pro AI',
+          upiQrUrl: upiQrUrl.trim(),
+          paymentInstructions: paymentInstructions.trim(),
+          updatedAt: nowIso,
+          updatedBy: user?.email || 'Admin',
+        },
+        { merge: true }
+      );
+
+      if (upiId.trim() || upiQrUrl.trim()) {
+        await setDoc(
+          doc(db, 'payment_gateways', 'upi_direct'),
+          {
+            id: 'upi_direct',
+            name: 'Direct UPI / QR',
+            label: 'Direct UPI & QR Code',
+            enabled: true,
+            mode: 'live',
+            upiId: upiId.trim(),
+            merchantId: upiMerchantName.trim() || 'JobConnect Pro AI',
+            qrUrl: upiQrUrl.trim(),
+            instructions: paymentInstructions.trim(),
+            updatedAt: nowIso,
+            updatedBy: user?.email || 'Admin',
+          },
+          { merge: true }
+        );
       }
-      
-      toast({ title: "Payment Success", description: `Amount of ₹${amount} has been paid.` });
-    }).catch((err) => {
+
+      toast({
+        title: 'ग्लोबल पेमेंट सेटिंग लाइव हो गई!',
+        description: `Training Fee ₹${fee.toLocaleString()}, Commission ${comm}%, और Withdrawal Limits तुरंत पूरे प्लेटफॉर्म पर लागू हो गए हैं।`,
+      });
+    } catch (err) {
+      console.error('Error saving payment config:', err);
+      toast({ title: 'Save Failed', description: 'Firestore write failed.', variant: 'destructive' });
+    } finally {
+      setSavingConfig(false);
+    }
+  };
+
+  const handleToggleGatewayLive = async (gw: any, nextEnabled: boolean) => {
+    if (!db) return;
+    setTogglingGw(gw.id);
+    try {
+      await setDoc(
+        doc(db, 'payment_gateways', gw.id),
+        {
+          enabled: nextEnabled,
+          updatedAt: new Date().toISOString(),
+          updatedBy: user?.email || 'Admin',
+        },
+        { merge: true }
+      );
+      toast({
+        title: `${gw.name || gw.id} ${nextEnabled ? 'LIVE ON' : 'OFF'}`,
+        description: 'चेकआउट और एप्लिकेशन फॉर्म पर तुरंत अपडेट हो गया।',
+      });
+    } catch (err) {
+      console.error('Gateway toggle error:', err);
+      toast({ title: 'Toggle Failed', variant: 'destructive' });
+    } finally {
+      setTogglingGw(null);
+    }
+  };
+
+  const handleUploadQr = async (file: File) => {
+    setUploadingQr(true);
+    try {
+      const url = await uploadMediaFile(storage, `payment-qr/global-upi/${Date.now()}_${file.name}`, file);
+      setUpiQrUrl(url);
+      toast({ title: 'UPI QR Uploaded!', description: 'अब Save Global Payment Settings पर क्लिक करें।' });
+    } catch (err) {
+      console.error('QR upload error:', err);
+      toast({ title: 'QR Upload Failed', variant: 'destructive' });
+    } finally {
+      setUploadingQr(false);
+    }
+  };
+
+  const handleProcessPayout = async (payout: any, action: 'Paid' | 'Rejected') => {
+    if (!db) return;
+    setProcessingId(payout.id);
+    const nowIso = new Date().toISOString();
+
+    try {
+      await updateDoc(doc(db, 'payouts', payout.id), {
+        status: action,
+        processedAt: nowIso,
+        processedBy: user?.email || 'Admin',
+      });
+
+      if (action === 'Paid' && payout.candidateUid) {
+        const candRef = doc(db, 'candidates', payout.candidateUid);
+        const candSnap = await getDoc(candRef);
+        if (candSnap.exists()) {
+          const candData = candSnap.data();
+          const currentBal = Number(candData.walletBalance || 0);
+          const currentWithdrawn = Number(candData.withdrawnAmount || 0);
+          const amt = Number(payout.amount || 0);
+          await updateDoc(candRef, {
+            walletBalance: Math.max(0, currentBal - amt),
+            withdrawnAmount: currentWithdrawn + amt,
+            updatedAt: nowIso,
+          });
+        }
+
+        await addDoc(collection(db, 'transactions'), {
+          userId: payout.candidateUid,
+          userName: payout.candidateName || 'Agent',
+          type: 'payout',
+          title: `Bank/UPI Payout Released (${payout.method || 'Transfer'})`,
+          amount: Number(payout.amount || 0),
+          gateway: payout.method || 'Bank Transfer',
+          status: 'Paid',
+          referenceId: payout.id,
+          createdAt: nowIso,
+        });
+      }
+
+      if (payout.candidateUid) {
+        await addDoc(collection(db, 'notifications'), {
+          userId: payout.candidateUid,
+          title: action === 'Paid' ? 'Withdrawal Paid!' : 'Withdrawal Request Rejected',
+          message:
+            action === 'Paid'
+              ? `₹${Number(payout.amount || 0).toLocaleString()} has been transferred to ${payout.accountDetails || 'your account'}.`
+              : `Your withdrawal request of ₹${Number(payout.amount || 0).toLocaleString()} was rejected. Contact Help Center for details.`,
+          unread: true,
+          type: 'payout',
+          createdAt: nowIso,
+        });
+      }
+
+      toast({
+        title: action === 'Paid' ? 'Payout Marked Paid!' : 'Payout Rejected',
+        description: `₹${Number(payout.amount || 0).toLocaleString()} updated live for ${payout.candidateName || 'Agent'}.`,
+      });
+    } catch (err) {
       console.error('Error processing payout:', err);
-      toast({ title: "Error", description: "Failed to process payment.", variant: "destructive" });
-    });
+      toast({ title: 'Payout Action Failed', variant: 'destructive' });
+    } finally {
+      setProcessingId(null);
+    }
+  };
+
+  const handleExportLedgerCsv = () => {
+    const rows = [
+      ['Record Type', 'ID', 'User', 'Method/Gateway', 'Amount (INR)', 'Status', 'Date'],
+      ...transactions.map((t: any) => [
+        t.type || 'Payment',
+        t.transactionId || t.id,
+        `"${String(t.userName || t.userId || '').replace(/"/g, '""')}"`,
+        t.gateway || t.paymentMethod || 'UPI',
+        Number(t.amount || 0),
+        t.status || 'Success',
+        t.createdAt ? format(new Date(t.createdAt), 'dd MMM yyyy hh:mm a') : '',
+      ]),
+      ...payouts.map((p: any) => [
+        'Payout Request',
+        p.id,
+        `"${String(p.candidateName || p.candidateUid || '').replace(/"/g, '""')}"`,
+        p.method || 'Bank Transfer',
+        Number(p.amount || 0),
+        p.status || 'Requested',
+        p.requestedAt ? format(new Date(p.requestedAt), 'dd MMM yyyy hh:mm a') : '',
+      ]),
+    ];
+
+    const csv = rows.map((r) => r.join(',')).join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `jobconnect-live-ledger-${format(new Date(), 'yyyy-MM-dd')}.csv`;
+    link.click();
+    URL.revokeObjectURL(url);
+    toast({ title: 'CSV Ledger Downloaded!', description: 'लाइव फाइनेंस रिपोर्ट डाउनलोड हो गई है।' });
   };
 
   return (
-    <div className="space-y-10 pb-12">
-      <header className="flex flex-col md:flex-row md:items-end justify-between gap-4">
-        <div>
-           <h2 className="text-3xl font-black text-slate-900 tracking-tight uppercase">Financial Operations</h2>
-           <p className="text-slate-500 font-medium text-sm mt-1">Manage platform revenue, partner payouts and gateway settings.</p>
+    <div className="space-y-8 pb-20 max-w-7xl mx-auto animate-in fade-in duration-500">
+      <div className="box-3d-emerald rounded-[36px] p-6 sm:p-10 flex flex-col lg:flex-row lg:items-center justify-between gap-6">
+        <div className="space-y-2">
+          <Badge className="bg-emerald-600 text-white border-none px-4 py-1 rounded-full font-black text-[10px] uppercase tracking-widest">
+            LIVE GLOBAL FINANCE ENGINE
+          </Badge>
+          <h1 className="text-3xl sm:text-5xl font-black text-slate-950 uppercase tracking-tight leading-none">
+            Payments &amp; Payouts
+          </h1>
+          <p className="text-slate-700 font-bold text-sm sm:text-base max-w-2xl">
+            यहां जो भी पेमेंट फीस, UPI QR, कमीशन %, या विड्रॉल लिमिट सेट करेंगे वह तुरंत Agent Wallet, Checkout और Job Form पर लाइव हो जाएगा।
+          </p>
         </div>
-        <div className="flex gap-3">
-           <Button variant="outline" className="h-12 px-6 rounded-2xl font-black uppercase text-[10px] tracking-widest border-2">
-              <Download className="mr-2 h-4 w-4" /> Export Ledger
-           </Button>
-        </div>
-      </header>
 
-      {/* Financial Stats */}
-      <div className="grid md:grid-cols-3 gap-6">
-         <StatsCard label="Pending Payouts" val={`₹ ${pendingPayouts.reduce((sum, p) => sum + p.amount, 0).toLocaleString()}`} color="bg-amber-100 text-amber-700" icon={Clock} />
-         <StatsCard label="Completed Payouts" val={`₹ ${totalPaid.toLocaleString()}`} color="bg-emerald-100 text-emerald-700" icon={CheckCircle2} />
-         <StatsCard label="Platform Revenue" val="₹ 4.25 L" color="bg-blue-100 text-blue-700" icon={TrendingUp} />
+        <div className="flex flex-wrap gap-3 shrink-0">
+          <Button
+            onClick={handleExportLedgerCsv}
+            variant="outline"
+            className="h-12 px-5 rounded-2xl border-2 border-emerald-300 bg-white hover:bg-emerald-50 font-black uppercase text-xs text-emerald-900"
+          >
+            <Download className="h-4 w-4 mr-2" /> Export Live CSV
+          </Button>
+          <Button asChild className="btn-3d-primary h-12 px-6 rounded-2xl text-white font-black uppercase text-xs">
+            <Link href="/admin/gateways">
+              Configure Gateways <ArrowRight className="h-4 w-4 ml-2" />
+            </Link>
+          </Button>
+        </div>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
-         {/* Payout Requests List */}
-         <div className="lg:col-span-8">
-            <Card className="border-none shadow-sm rounded-[40px] overflow-hidden bg-white">
-               <CardHeader className="p-8 border-b border-slate-50 flex flex-row items-center justify-between bg-slate-50/50">
-                  <div>
-                     <CardTitle className="text-xl font-black text-slate-900 uppercase">Payout Requests</CardTitle>
-                     <CardDescription className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Active withdrawal requests from partners</CardDescription>
-                  </div>
-                  <Badge className="bg-blue-600 text-white border-none uppercase text-[9px] font-black px-3">{pendingPayouts.length} New</Badge>
-               </CardHeader>
-               <CardContent className="p-0">
-                  <Table>
-                     <TableHeader className="bg-slate-50/80">
-                        <TableRow className="border-slate-100 hover:bg-transparent">
-                           <TableHead className="px-8 font-black uppercase text-[10px] tracking-widest py-5">Partner</TableHead>
-                           <TableHead className="font-black uppercase text-[10px] tracking-widest">Amount</TableHead>
-                           <TableHead className="font-black uppercase text-[10px] tracking-widest">Method</TableHead>
-                           <TableHead className="text-right pr-8 font-black uppercase text-[10px] tracking-widest">Action</TableHead>
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
+        <Card className="box-3d-sky rounded-3xl p-6 bg-white">
+          <p className="text-[11px] font-black uppercase text-sky-700">Live Revenue Collected</p>
+          <p className="text-3xl font-black text-slate-950 mt-1">₹ {stats.totalRevenue.toLocaleString()}</p>
+          <p className="text-xs font-bold text-slate-500 mt-1">{stats.txnCount} live transactions</p>
+        </Card>
+        <Card className="box-3d-orange rounded-3xl p-6 bg-white">
+          <p className="text-[11px] font-black uppercase text-orange-700">Pending Payouts</p>
+          <p className="text-3xl font-black text-orange-950 mt-1">₹ {stats.totalPending.toLocaleString()}</p>
+          <p className="text-xs font-bold text-slate-500 mt-1">{stats.pendingCount} requests waiting</p>
+        </Card>
+        <Card className="box-3d-emerald rounded-3xl p-6 bg-white">
+          <p className="text-[11px] font-black uppercase text-emerald-700">Total Paid to Agents</p>
+          <p className="text-3xl font-black text-emerald-950 mt-1">₹ {stats.totalPaidOut.toLocaleString()}</p>
+          <p className="text-xs font-bold text-slate-500 mt-1">{stats.paidCount} completed payouts</p>
+        </Card>
+        <Card className="box-3d-lavender rounded-3xl p-6 bg-white">
+          <p className="text-[11px] font-black uppercase text-indigo-700">Active Live Gateways</p>
+          <p className="text-3xl font-black text-indigo-950 mt-1">{stats.activeGatewaysCount}</p>
+          <p className="text-xs font-bold text-slate-500 mt-1">Synced to Checkout &amp; Apply Form</p>
+        </Card>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+        <div className="lg:col-span-8">
+          <Tabs defaultValue="payouts" className="space-y-5">
+            <TabsList className="bg-white border-2 border-sky-200 p-1.5 rounded-2xl h-auto grid grid-cols-2 gap-2">
+              <TabsTrigger
+                value="payouts"
+                className="rounded-xl py-3 font-black uppercase text-xs data-[state=active]:bg-sky-600 data-[state=active]:text-white"
+              >
+                <Wallet className="h-4 w-4 mr-2" /> Agent Payout Requests ({payouts.length})
+              </TabsTrigger>
+              <TabsTrigger
+                value="transactions"
+                className="rounded-xl py-3 font-black uppercase text-xs data-[state=active]:bg-emerald-600 data-[state=active]:text-white"
+              >
+                <Receipt className="h-4 w-4 mr-2" /> Live Payment Ledger ({transactions.length})
+              </TabsTrigger>
+            </TabsList>
+
+            <TabsContent value="payouts">
+              <Card className="box-3d-sky rounded-[32px] border-2 bg-white overflow-hidden">
+                <CardHeader className="bg-sky-50/70 p-6 border-b-2 border-white">
+                  <CardTitle className="text-xl font-black text-slate-950 uppercase">
+                    Agent Withdrawal Queue
+                  </CardTitle>
+                  <CardDescription className="text-xs font-bold text-slate-600">
+                    Approve करते ही Agent का Wallet Balance और Withdrawal History लाइव अपडेट हो जाएगा
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="p-0 overflow-x-auto">
+                  {payoutsLoading ? (
+                    <div className="p-16 text-center">
+                      <Loader2 className="h-10 w-10 animate-spin text-sky-600 mx-auto" />
+                    </div>
+                  ) : payouts.length === 0 ? (
+                    <div className="p-16 text-center space-y-2">
+                      <Clock className="h-10 w-10 text-slate-400 mx-auto" />
+                      <p className="font-black text-slate-700 uppercase text-sm">कोई विड्रॉल रिक्वेस्ट नहीं है</p>
+                    </div>
+                  ) : (
+                    <Table>
+                      <TableHeader className="bg-slate-50">
+                        <TableRow>
+                          <TableHead className="font-black uppercase text-[10px]">Agent &amp; Account</TableHead>
+                          <TableHead className="font-black uppercase text-[10px]">Amount</TableHead>
+                          <TableHead className="font-black uppercase text-[10px]">Status</TableHead>
+                          <TableHead className="text-right font-black uppercase text-[10px]">Action</TableHead>
                         </TableRow>
-                     </TableHeader>
-                     <TableBody>
-                        {payoutsLoading ? (
-                           <TableRow><TableCell colSpan={4} className="text-center py-12 text-slate-300 font-bold animate-pulse">Fetching Payouts...</TableCell></TableRow>
-                        ) : pendingPayouts.length === 0 ? (
-                           <TableRow><TableCell colSpan={4} className="text-center py-12 text-slate-400 font-bold uppercase text-xs tracking-widest">No pending requests.</TableCell></TableRow>
-                        ) : pendingPayouts.map((p) => (
-                           <TableRow key={p.id} className="hover:bg-slate-50/50 transition-colors border-slate-100">
-                              <TableCell className="px-8 py-6">
-                                 <div className="font-black text-slate-900">{p.candidateName}</div>
-                                 <div className="text-[9px] font-bold text-slate-400 uppercase tracking-widest">{format(new Date(p.requestedAt), 'dd MMM, HH:mm')}</div>
+                      </TableHeader>
+                      <TableBody>
+                        {payouts.map((p: any) => {
+                          const isPending = ['Requested', 'Pending', 'Processing'].includes(p.status);
+                          return (
+                            <TableRow key={p.id}>
+                              <TableCell>
+                                <p className="font-black text-slate-950 text-sm">{p.candidateName || 'Agent'}</p>
+                                <p className="text-xs font-bold text-slate-600">{p.accountDetails || p.upiId || 'Bank'}</p>
+                                <p className="text-[10px] font-bold text-slate-400">
+                                  {p.requestedAt ? format(new Date(p.requestedAt), 'dd MMM yyyy • hh:mm a') : ''}
+                                </p>
+                              </TableCell>
+                              <TableCell className="font-black text-lg text-slate-950 whitespace-nowrap">
+                                ₹ {Number(p.amount || 0).toLocaleString()}
                               </TableCell>
                               <TableCell>
-                                 <div className="text-lg font-black text-emerald-600">₹ {p.amount.toLocaleString()}</div>
+                                <Badge
+                                  className={cn(
+                                    'rounded-full px-3 py-1 font-black text-[10px] uppercase border-none',
+                                    p.status === 'Paid'
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : p.status === 'Rejected'
+                                      ? 'bg-rose-100 text-rose-800'
+                                      : 'bg-amber-100 text-amber-800'
+                                  )}
+                                >
+                                  {p.status}
+                                </Badge>
                               </TableCell>
-                              <TableCell>
-                                 <div className="flex items-center gap-2">
-                                    <div className="bg-blue-50 p-1.5 rounded-lg text-blue-600"><Landmark className="h-3 w-3" /></div>
-                                    <span className="text-[10px] font-bold text-slate-600 uppercase">{p.method} • {p.accountDetails.slice(-4)}</span>
-                                 </div>
+                              <TableCell className="text-right whitespace-nowrap">
+                                {isPending ? (
+                                  <div className="inline-flex items-center gap-2">
+                                    <Button
+                                      size="sm"
+                                      disabled={processingId === p.id}
+                                      onClick={() => handleProcessPayout(p, 'Paid')}
+                                      className="bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-black text-[11px] uppercase"
+                                    >
+                                      {processingId === p.id ? (
+                                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                      ) : (
+                                        <>
+                                          <CheckCircle2 className="h-3.5 w-3.5 mr-1" /> Mark Paid
+                                        </>
+                                      )}
+                                    </Button>
+                                    <Button
+                                      size="sm"
+                                      variant="outline"
+                                      disabled={processingId === p.id}
+                                      onClick={() => handleProcessPayout(p, 'Rejected')}
+                                      className="border-rose-200 text-rose-700 hover:bg-rose-50 rounded-xl font-black text-[11px] uppercase"
+                                    >
+                                      <XCircle className="h-3.5 w-3.5 mr-1" /> Reject
+                                    </Button>
+                                  </div>
+                                ) : (
+                                  <span className="text-[11px] font-black uppercase text-slate-400">
+                                    {p.status === 'Paid' ? 'Settled' : 'Closed'}
+                                  </span>
+                                )}
                               </TableCell>
-                              <TableCell className="text-right pr-8">
-                                 <Button onClick={() => handleProcessPayout(p.id, p.candidateUid, p.amount)} size="sm" className="h-10 px-6 rounded-xl bg-emerald-600 hover:bg-emerald-700 font-black text-[9px] uppercase shadow-lg shadow-emerald-600/20">Mark as Paid</Button>
-                              </TableCell>
-                           </TableRow>
+                            </TableRow>
+                          );
+                        })}
+                      </TableBody>
+                    </Table>
+                  )}
+                </CardContent>
+              </Card>
+            </TabsContent>
+
+            <TabsContent value="transactions">
+              <Card className="box-3d-emerald rounded-[32px] border-2 bg-white overflow-hidden">
+                <CardHeader className="bg-emerald-50/70 p-6 border-b-2 border-white">
+                  <CardTitle className="text-xl font-black text-slate-950 uppercase">
+                    Real-Time Payment Transactions
+                  </CardTitle>
+                  <CardDescription className="text-xs font-bold text-slate-600">
+                    Training Fee, Subscription Checkout और Payouts का पूरा लाइव लेजर
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="p-0 overflow-x-auto">
+                  {txnsLoading ? (
+                    <div className="p-16 text-center">
+                      <Loader2 className="h-10 w-10 animate-spin text-emerald-600 mx-auto" />
+                    </div>
+                  ) : transactions.length === 0 ? (
+                    <div className="p-16 text-center space-y-2">
+                      <CreditCard className="h-10 w-10 text-slate-400 mx-auto" />
+                      <p className="font-black text-slate-700 uppercase text-sm">अभी कोई ट्रांजैक्शन रिकॉर्ड नहीं है</p>
+                    </div>
+                  ) : (
+                    <Table>
+                      <TableHeader className="bg-slate-50">
+                        <TableRow>
+                          <TableHead className="font-black uppercase text-[10px]">User &amp; Description</TableHead>
+                          <TableHead className="font-black uppercase text-[10px]">Gateway / UTR</TableHead>
+                          <TableHead className="font-black uppercase text-[10px]">Amount</TableHead>
+                          <TableHead className="text-right font-black uppercase text-[10px]">Status</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {transactions.map((t: any) => (
+                          <TableRow key={t.id}>
+                            <TableCell>
+                              <p className="font-black text-slate-950 text-sm">
+                                {t.userName || t.planName || 'Platform Payment'}
+                              </p>
+                              <p className="text-xs font-bold text-slate-600">
+                                {t.title || t.planName || t.type || 'Transaction'}
+                              </p>
+                              <p className="text-[10px] font-bold text-slate-400">
+                                {t.createdAt ? format(new Date(t.createdAt), 'dd MMM yyyy • hh:mm a') : ''}
+                              </p>
+                            </TableCell>
+                            <TableCell>
+                              <Badge className="bg-sky-100 text-sky-900 border-none font-black text-[10px] uppercase">
+                                {t.gateway || t.paymentMethod || 'UPI'}
+                              </Badge>
+                              {(t.utrNumber || t.transactionId) && (
+                                <p className="text-[11px] font-mono font-bold text-slate-600 mt-1">
+                                  Ref: {t.utrNumber || t.transactionId}
+                                </p>
+                              )}
+                            </TableCell>
+                            <TableCell className="font-black text-base text-slate-950 whitespace-nowrap">
+                              ₹ {Number(t.amount || 0).toLocaleString()}
+                            </TableCell>
+                            <TableCell className="text-right">
+                              <Badge className="bg-emerald-100 text-emerald-800 border-none font-black text-[10px] uppercase">
+                                {t.status || 'Success'}
+                              </Badge>
+                            </TableCell>
+                          </TableRow>
                         ))}
-                     </TableBody>
-                  </Table>
-               </CardContent>
-            </Card>
-         </div>
+                      </TableBody>
+                    </Table>
+                  )}
+                </CardContent>
+              </Card>
+            </TabsContent>
+          </Tabs>
+        </div>
 
-         {/* Settings & Gateways */}
-         <div className="lg:col-span-4 space-y-8">
-            <Card className="border-none shadow-sm rounded-[32px] bg-white">
-               <CardHeader className="p-8 pb-4">
-                  <div className="flex items-center gap-3">
-                     <div className="bg-blue-100 p-2.5 rounded-2xl text-blue-600"><Settings className="h-5 w-5" /></div>
-                     <CardTitle className="text-sm font-black uppercase text-slate-900 tracking-tight">Financial Settings</CardTitle>
-                  </div>
-               </CardHeader>
-               <CardContent className="p-8 pt-0 space-y-6">
-                  <div className="space-y-2">
-                     <Label className="text-[10px] font-black uppercase text-slate-400 tracking-widest ml-1">Platform Commission (%)</Label>
-                     <div className="flex gap-2">
-                        <Input value={commission} onChange={e => setCommission(Number(e.target.value))} className="h-12 bg-slate-50 border-slate-100 font-bold rounded-xl" />
-                        <Button variant="outline" className="h-12 w-12 rounded-xl border-2"><Save className="h-4 w-4" /></Button>
-                     </div>
-                  </div>
-                  <div className="p-4 bg-blue-50 border border-blue-100 rounded-2xl flex items-start gap-3">
-                     <Zap className="h-4 w-4 text-blue-600 shrink-0 mt-1" />
-                     <p className="text-[10px] font-bold text-blue-700 leading-relaxed uppercase">Commission is automatically deducted before adding to partner wallet.</p>
-                  </div>
-               </CardContent>
-            </Card>
+        <div className="lg:col-span-4 space-y-6">
+          <Card className="box-3d-lavender rounded-[32px] border-2 bg-white overflow-hidden">
+            <CardHeader className="bg-indigo-50/80 p-6 border-b-2 border-white">
+              <CardTitle className="text-lg font-black text-slate-950 uppercase flex items-center gap-2">
+                <IndianRupee className="h-5 w-5 text-indigo-600" /> Global Payment Settings
+              </CardTitle>
+              <CardDescription className="text-xs font-bold text-slate-600">
+                पूरे प्लेटफॉर्म पर लाइव फीस, कमीशन और विड्रॉल नियम
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="p-6 space-y-4">
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <Label className="text-[11px] font-black uppercase text-slate-700 flex items-center gap-1">
+                    <Percent className="h-3.5 w-3.5 text-indigo-600" /> Commission %
+                  </Label>
+                  <Input
+                    type="number"
+                    min={0}
+                    max={100}
+                    value={commissionPercent}
+                    onChange={(e) => setCommissionPercent(e.target.value)}
+                    className="h-11 rounded-xl border-2 border-indigo-200 font-black"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label className="text-[11px] font-black uppercase text-slate-700">Training Fee (₹)</Label>
+                  <Input
+                    type="number"
+                    min={0}
+                    value={defaultTrainingFee}
+                    onChange={(e) => setDefaultTrainingFee(e.target.value)}
+                    className="h-11 rounded-xl border-2 border-sky-200 font-black"
+                  />
+                </div>
+              </div>
 
-            <Card className="border-none shadow-sm rounded-[32px] bg-white overflow-hidden">
-               <CardHeader className="p-8 pb-4 bg-slate-900 text-white">
-                  <div className="flex items-center gap-3">
-                     <CreditCard className="h-5 w-5 text-blue-400" />
-                     <CardTitle className="text-sm font-black uppercase tracking-tight">Active Gateways</CardTitle>
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <Label className="text-[11px] font-black uppercase text-slate-700">1st Withdraw Min (₹)</Label>
+                  <Input
+                    type="number"
+                    min={0}
+                    value={firstWithdrawalMin}
+                    onChange={(e) => setFirstWithdrawalMin(e.target.value)}
+                    className="h-11 rounded-xl border-2 border-amber-200 font-black"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label className="text-[11px] font-black uppercase text-slate-700">Next Withdraw Min (₹)</Label>
+                  <Input
+                    type="number"
+                    min={0}
+                    value={minWithdrawalAmount}
+                    onChange={(e) => setMinWithdrawalAmount(e.target.value)}
+                    className="h-11 rounded-xl border-2 border-emerald-200 font-black"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label className="text-[11px] font-black uppercase text-slate-700">Live Official UPI ID</Label>
+                <Input
+                  value={upiId}
+                  onChange={(e) => setUpiId(e.target.value)}
+                  placeholder="business@okaxis"
+                  className="h-11 rounded-xl border-2 border-emerald-200 font-bold"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <Label className="text-[11px] font-black uppercase text-slate-700">Merchant Name</Label>
+                <Input
+                  value={upiMerchantName}
+                  onChange={(e) => setUpiMerchantName(e.target.value)}
+                  placeholder="JobConnect Pro AI"
+                  className="h-11 rounded-xl border-2 border-slate-200 font-bold"
+                />
+              </div>
+
+              <div className="space-y-2">
+                <Label className="text-[11px] font-black uppercase text-slate-700">Live UPI QR Image</Label>
+                <div className="flex items-center gap-3 p-3 rounded-2xl bg-emerald-50/70 border border-emerald-200">
+                  {upiQrUrl ? (
+                    <img
+                      src={upiQrUrl}
+                      alt="Global UPI QR"
+                      referrerPolicy="no-referrer"
+                      className="h-14 w-14 rounded-lg object-contain bg-white border border-emerald-200"
+                    />
+                  ) : (
+                    <div className="h-14 w-14 rounded-lg bg-white border border-emerald-200 flex items-center justify-center text-emerald-500">
+                      <QrCode className="h-6 w-6" />
+                    </div>
+                  )}
+                  <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-black uppercase cursor-pointer">
+                    {uploadingQr ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
+                    <span>{uploadingQr ? 'Uploading...' : 'Upload QR'}</span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      className="hidden"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (f) handleUploadQr(f);
+                      }}
+                    />
+                  </label>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label className="text-[11px] font-black uppercase text-slate-700">Payment Instructions</Label>
+                <Input
+                  value={paymentInstructions}
+                  onChange={(e) => setPaymentInstructions(e.target.value)}
+                  placeholder="पेमेंट के बाद UTR नंबर जरूर सबमिट करें"
+                  className="h-11 rounded-xl border-2 border-slate-200 font-semibold text-xs"
+                />
+              </div>
+
+              <Button
+                onClick={handleSavePaymentConfig}
+                disabled={savingConfig}
+                className="btn-3d-primary w-full h-12 rounded-xl text-white font-black uppercase text-xs tracking-wider"
+              >
+                {savingConfig ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : <Save className="h-4 w-4 mr-2" />}
+                Save Global Payment Settings
+              </Button>
+            </CardContent>
+          </Card>
+
+          <Card className="box-3d-sky rounded-[32px] border-2 bg-white overflow-hidden">
+            <CardHeader className="bg-sky-50/80 p-6 border-b-2 border-white">
+              <CardTitle className="text-lg font-black text-slate-950 uppercase flex items-center gap-2">
+                <Zap className="h-5 w-5 text-sky-600" /> Live Payment Gateways
+              </CardTitle>
+              <CardDescription className="text-xs font-bold text-slate-600">
+                ऑन/ऑफ करते ही Checkout पर तुरंत लाइव बदलेगा
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="p-5 space-y-3">
+              {(!liveGateways || liveGateways.length === 0) ? (
+                <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-center space-y-2">
+                  <p className="text-xs font-black text-amber-900">अभी कोई पेमेंट गेटवे कॉन्फ़िगर नहीं है</p>
+                  <Button asChild size="sm" className="bg-sky-600 text-white rounded-xl font-black text-[11px] uppercase">
+                    <Link href="/admin/gateways">Setup Gateways Now</Link>
+                  </Button>
+                </div>
+              ) : (
+                liveGateways.map((gw: any) => (
+                  <div
+                    key={gw.id}
+                    className="flex items-center justify-between p-3.5 rounded-2xl bg-sky-50/60 border border-sky-200"
+                  >
+                    <div>
+                      <p className="font-black text-sm text-slate-950">{gw.name || gw.id}</p>
+                      <p className="text-[10px] font-bold text-slate-500 uppercase">
+                        {gw.mode === 'test' ? 'Test Mode' : 'Live Mode'}
+                      </p>
+                    </div>
+                    <Switch
+                      checked={Boolean(gw.enabled)}
+                      disabled={togglingGw === gw.id}
+                      onCheckedChange={(v) => handleToggleGatewayLive(gw, v)}
+                    />
                   </div>
-               </CardHeader>
-               <CardContent className="p-8 space-y-6">
-                  <GatewayToggle label="Razorpay" active={true} />
-                  <GatewayToggle label="Paytm Business" active={true} />
-                  <GatewayToggle label="Cashfree Payouts" active={false} />
-                  <Button className="w-full h-12 bg-blue-600 hover:bg-blue-700 font-black uppercase text-[10px] tracking-widest rounded-2xl shadow-xl shadow-blue-600/20">Add New Gateway</Button>
-               </CardContent>
-            </Card>
-         </div>
+                ))
+              )}
+
+              <Button
+                asChild
+                variant="outline"
+                className="w-full h-11 rounded-xl border-2 border-sky-200 text-sky-900 font-black uppercase text-xs"
+              >
+                <Link href="/admin/gateways">Manage Keys, QR &amp; Links →</Link>
+              </Button>
+            </CardContent>
+          </Card>
+        </div>
       </div>
     </div>
   );
-}
-
-function GatewayToggle({ label, active }: any) {
-   return (
-      <div className="flex items-center justify-between p-4 rounded-2xl border-2 border-slate-50 hover:border-blue-100 transition-all cursor-pointer">
-         <div className="flex items-center gap-3">
-            <div className={cn("h-2 w-2 rounded-full", active ? "bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.5)]" : "bg-slate-300")} />
-            <span className="text-[11px] font-black uppercase text-slate-700 tracking-tight">{label}</span>
-         </div>
-         <Switch checked={active} />
-      </div>
-   )
-}
-
-function StatsCard({ label, val, color, icon: Icon }: any) {
-    return (
-        <Card className="border-none shadow-sm rounded-[32px] bg-white p-8 group hover:shadow-xl transition-all">
-            <div className="flex items-center justify-between">
-                <div>
-                   <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1">{label}</p>
-                   <p className="text-3xl font-black text-slate-900 tracking-tighter">{val}</p>
-                </div>
-                <div className={`p-4 rounded-2xl transition-transform group-hover:scale-110 shadow-sm ${color}`}><Icon className="h-6 w-6" /></div>
-            </div>
-        </Card>
-    )
 }

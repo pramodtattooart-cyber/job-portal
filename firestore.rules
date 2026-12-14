@@ -1,4 +1,3 @@
-
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -8,12 +7,88 @@ service cloud.firestore {
     }
     function isAdmin() {
       return isAuthenticated() && (
-        request.auth.token.admin == true || 
+        request.auth.token.admin == true ||
+        request.auth.token.email == 'pramodtattooart@gmail.com' ||
         request.auth.token.email == 'admin@jobconnect.pro'
       );
     }
     function isOwner(userId) {
       return isAuthenticated() && request.auth.uid == userId;
+    }
+    function notEscalatingRole() {
+      return !('role' in request.resource.data) || request.resource.data.role != 'admin';
+    }
+
+    // Cryptographic single-use webhook signature check for External Website Vendor Sync
+    function isValidWebhookVendorCreate(vendorId) {
+      let cfgPath = /databases/$(database)/documents/system_config/webhook_bridge;
+      let refPath = /databases/$(database)/documents/referral_codes/$(request.resource.data.referredByCode);
+      return exists(cfgPath) &&
+             exists(refPath) &&
+             get(cfgPath).data.enabled == true &&
+             get(cfgPath).data.webhookSecret is string &&
+             get(cfgPath).data.webhookSecret.size() >= 12 &&
+             request.resource.data.syncedFromExternal == true &&
+             request.resource.data.referredByCode is string &&
+             request.resource.data.candidateUid == get(refPath).data.candidateUid &&
+             request.resource.data.syncSignature is string &&
+             request.resource.data.syncSignature == hashing.sha256(get(cfgPath).data.webhookSecret + ':' + vendorId).toBase64();
+    }
+
+    // Admin-only System Configuration (Webhook Bridge Secrets, etc.)
+    match /system_config/{docId} {
+      allow read, write: if isAdmin();
+    }
+
+    // Public Site Settings: Contact Support, Legal Policies (Terms/Privacy/Returns/FAQ), Payment & Platform Config
+    // Readable globally in real time; Editable ONLY by Admin
+    match /site_settings/{docId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // Live Help Center Support Tickets (Isolated per User; Admin has full inbox & reply access)
+    match /help_requests/{ticketId} {
+      allow list: if isAdmin() || (isAuthenticated() && resource.data.userUid == request.auth.uid);
+      allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.userUid == request.auth.uid));
+      allow create: if isAdmin() || (
+        isAuthenticated() &&
+        request.resource.data.userUid == request.auth.uid &&
+        request.resource.data.subject is string &&
+        request.resource.data.subject.size() > 0 &&
+        request.resource.data.subject.size() <= 200 &&
+        request.resource.data.message is string &&
+        request.resource.data.message.size() > 0 &&
+        request.resource.data.message.size() <= 3000 &&
+        (!('status' in request.resource.data) || request.resource.data.status == 'New') &&
+        (!('adminReply' in request.resource.data) || request.resource.data.adminReply == '')
+      );
+      allow update, delete: if isAdmin();
+    }
+
+    // Refer ID Synchronization Audit Logs (Isolated per Agent; Admin sees all)
+    match /refer_id_sync_logs/{logId} {
+      allow list: if isAdmin() || (isAuthenticated() && resource.data.agentUid == request.auth.uid);
+      allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.agentUid == request.auth.uid));
+      allow create: if isAdmin() || (isAuthenticated() && request.resource.data.agentUid == request.auth.uid);
+      allow update, delete: if isAdmin();
+    }
+
+    // Referral Code Lookup Registry (Duplicate Refer ID protected: non-admins cannot hijack another agent's code)
+    match /referral_codes/{code} {
+      allow get: if true;
+      allow list: if isAdmin();
+      allow create: if isAdmin() || (
+        isAuthenticated() &&
+        request.resource.data.candidateUid == request.auth.uid &&
+        !exists(/databases/$(database)/documents/referral_codes/$(code))
+      );
+      allow update: if isAdmin() || (
+        isAuthenticated() &&
+        resource.data.candidateUid == request.auth.uid &&
+        request.resource.data.candidateUid == request.auth.uid
+      );
+      allow delete: if isAdmin();
     }
 
     // Public Nodes
@@ -21,35 +96,66 @@ service cloud.firestore {
       allow read: if true;
       allow write: if isAdmin();
     }
-    
+
     match /campaigns/{campId} {
       allow read: if true;
       allow write: if isAdmin();
     }
-    
+
     match /subscription_plans/{planId} {
       allow read: if true;
       allow write: if isAdmin();
     }
 
     match /training_courses/{courseId} {
-      allow read: if true;
+      allow read: if isAuthenticated();
       allow write: if isAdmin();
     }
 
-    // Candidate Matrix
+    // Persistent Training Progress & Video Replay Tracking
+    // Strictly isolated per User; Admin has full tracking visibility.
+    // Replaying a video can NEVER reset completed/trainingCompleted from true back to false.
+    match /training_progress/{uid} {
+      allow get: if isAdmin() || isOwner(uid);
+      allow list: if isAdmin();
+      allow create: if isAdmin() || (isOwner(uid) && request.resource.data.uid == request.auth.uid);
+      allow update: if isAdmin() || (
+        isOwner(uid) &&
+        request.resource.data.uid == request.auth.uid &&
+        (!('trainingCompleted' in resource.data) || resource.data.trainingCompleted != true || request.resource.data.trainingCompleted == true)
+      );
+      allow delete: if isAdmin();
+
+      match /videos/{videoId} {
+        allow read: if isAdmin() || isOwner(uid);
+        allow create: if isAdmin() || isOwner(uid);
+        allow update: if isAdmin() || (
+          isOwner(uid) &&
+          (!('completed' in resource.data) || resource.data.completed != true || request.resource.data.completed == true)
+        );
+        allow delete: if isAdmin();
+      }
+    }
+
+    // Candidate Applications
     match /applications/{appId} {
       allow list: if isAdmin() || (isAuthenticated() && resource.data.candidateUid == request.auth.uid);
       allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.candidateUid == request.auth.uid));
-      allow create: if true;
+      allow create: if isAdmin() || (isAuthenticated() && request.resource.data.candidateUid == request.auth.uid);
       allow update, delete: if isAdmin();
     }
-    
+
+    // Candidate / Agent Profiles (PII protected; non-admins can NEVER modify or escalate their role or reset completed training)
     match /candidates/{uid} {
-      allow read: if true;
-      allow list: if isAdmin() || isAuthenticated();
-      allow create: if true;
-      allow update: if isOwner(uid) || isAdmin();
+      allow get: if isAdmin() || isOwner(uid);
+      allow list: if isAdmin();
+      allow create: if isAdmin() || (isOwner(uid) && notEscalatingRole() && (!('role' in request.resource.data) || request.resource.data.role in ['agent', 'candidate', 'vendor', 'user']));
+      allow update: if isAdmin() || (
+        isOwner(uid) &&
+        notEscalatingRole() &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role']) &&
+        (!('trainingCompleted' in resource.data) || resource.data.trainingCompleted != true || !('trainingCompleted' in request.resource.data) || request.resource.data.trainingCompleted == true)
+      );
       allow delete: if isAdmin();
     }
 
@@ -57,14 +163,15 @@ service cloud.firestore {
     match /payouts/{payoutId} {
       allow list: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.candidateUid == request.auth.uid));
       allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.candidateUid == request.auth.uid));
-      allow create: if isAuthenticated();
+      allow create: if isAdmin() || (isAuthenticated() && request.resource.data.candidateUid == request.auth.uid);
       allow update, delete: if isAdmin();
     }
 
+    // Vendors (onboarded by candidate OR synced securely from external website via Referral ID)
     match /vendors/{vendorId} {
       allow list: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.candidateUid == request.auth.uid));
       allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.candidateUid == request.auth.uid));
-      allow create: if isAuthenticated();
+      allow create: if isAdmin() || (isAuthenticated() && request.resource.data.candidateUid == request.auth.uid) || isValidWebhookVendorCreate(vendorId);
       allow update: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.candidateUid == request.auth.uid));
       allow delete: if isAdmin();
     }
@@ -72,7 +179,7 @@ service cloud.firestore {
     match /transactions/{txnId} {
       allow list: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.userId == request.auth.uid));
       allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.userId == request.auth.uid));
-      allow create: if isAuthenticated();
+      allow create: if isAdmin() || (isAuthenticated() && request.resource.data.userId == request.auth.uid);
       allow update, delete: if isAdmin();
     }
 
@@ -80,7 +187,7 @@ service cloud.firestore {
       allow read: if true;
       allow write: if isAdmin();
     }
-    
+
     match /notifications/{id} {
       allow list: if isAuthenticated() && (resource == null || resource.data.userId == request.auth.uid);
       allow get, update, delete: if isAuthenticated() && (resource == null || resource.data.userId == request.auth.uid);
@@ -90,7 +197,72 @@ service cloud.firestore {
     match /activations/{id} {
       allow list: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.candidateUid == request.auth.uid));
       allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.candidateUid == request.auth.uid));
-      allow create: if isAuthenticated();
+      allow create: if isAdmin() || (isAuthenticated() && request.resource.data.candidateUid == request.auth.uid);
+      allow update, delete: if isAdmin();
+    }
+
+    // Business Diary / Notebook CRM (Strictly isolated per Agent ownerUid; Admin has full oversight)
+    match /notebook_clients/{clientId} {
+      allow list: if isAdmin() || (isAuthenticated() && resource.data.ownerUid == request.auth.uid);
+      allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.ownerUid == request.auth.uid));
+      allow create: if isAdmin() || (
+        isAuthenticated() &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        (!('clientVerificationStatus' in request.resource.data) || request.resource.data.clientVerificationStatus == 'PENDING') &&
+        (!('notebookVerificationStatus' in request.resource.data) || request.resource.data.notebookVerificationStatus == 'PENDING')
+      );
+      allow update: if isAdmin() || (
+        isAuthenticated() &&
+        resource.data.ownerUid == request.auth.uid &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['clientVerificationStatus', 'notebookVerificationStatus', 'verificationRemarks', 'verifiedBy', 'verifiedAt'])
+      );
+      allow delete: if isAdmin();
+    }
+
+    match /notebook_client_notes/{noteId} {
+      allow list: if isAdmin() || (isAuthenticated() && resource.data.ownerUid == request.auth.uid);
+      allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.ownerUid == request.auth.uid));
+      allow create: if isAdmin() || (isAuthenticated() && request.resource.data.ownerUid == request.auth.uid);
+      allow update, delete: if isAdmin();
+    }
+
+    match /notebook_voice_notes/{voiceId} {
+      allow list: if isAdmin() || (isAuthenticated() && resource.data.ownerUid == request.auth.uid);
+      allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.ownerUid == request.auth.uid));
+      allow create: if isAdmin() || (isAuthenticated() && request.resource.data.ownerUid == request.auth.uid);
+      allow update, delete: if isAdmin();
+    }
+
+    match /notebook_followups/{followUpId} {
+      allow list: if isAdmin() || (isAuthenticated() && resource.data.ownerUid == request.auth.uid);
+      allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.ownerUid == request.auth.uid));
+      allow create: if isAdmin() || (isAuthenticated() && request.resource.data.ownerUid == request.auth.uid);
+      allow update: if isAdmin() || (
+        isAuthenticated() &&
+        resource.data.ownerUid == request.auth.uid &&
+        request.resource.data.ownerUid == request.auth.uid
+      );
+      allow delete: if isAdmin();
+    }
+
+    match /notebook_documents/{docId} {
+      allow list: if isAdmin() || (isAuthenticated() && resource.data.ownerUid == request.auth.uid);
+      allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.ownerUid == request.auth.uid));
+      allow create: if isAdmin() || (isAuthenticated() && request.resource.data.ownerUid == request.auth.uid);
+      allow update, delete: if isAdmin();
+    }
+
+    match /notebook_verifications/{verId} {
+      allow list: if isAdmin() || (isAuthenticated() && resource.data.ownerUid == request.auth.uid);
+      allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.ownerUid == request.auth.uid));
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /notebook_activity_logs/{logId} {
+      allow list: if isAdmin() || (isAuthenticated() && resource.data.ownerUid == request.auth.uid);
+      allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.ownerUid == request.auth.uid));
+      allow create: if isAdmin() || (isAuthenticated() && request.resource.data.ownerUid == request.auth.uid);
       allow update, delete: if isAdmin();
     }
 

@@ -1,190 +1,623 @@
 'use client';
 
 import { useState, useMemo } from 'react';
+import Link from 'next/link';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Badge } from '@/components/ui/badge';
-import { 
-  Users, 
-  TrendingUp, 
-  Search, 
-  Filter, 
-  Download, 
-  ArrowUpRight,
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogDescription,
+} from '@/components/ui/dialog';
+import {
+  Users,
+  Search,
+  Download,
   IndianRupee,
   Loader2,
-  Target,
   MapPin,
   Store,
-  Diamond,
   Clock,
   CheckCircle2,
-  X
+  X,
+  Globe,
+  Phone,
+  Eye,
+  Link2,
 } from 'lucide-react';
-import { Input } from '@/components/ui/input';
 import { useFirestore, useCollection, useUser } from '@/firebase';
-import { collection } from 'firebase/firestore';
+import { collection, query, limit, doc, updateDoc, increment } from 'firebase/firestore';
 import { cn } from '@/lib/utils';
-import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
-import { Button } from '@/components/ui/button';
-import Link from 'next/link';
-import { format } from 'date-fns';
+import { useToast } from '@/hooks/use-toast';
+
+function parseDateMs(val: any): number {
+  if (!val) return 0;
+  if (typeof val === 'number') return val;
+  if (typeof val?.toMillis === 'function') return val.toMillis();
+  if (typeof val?.seconds === 'number') return val.seconds * 1000;
+  const parsed = Date.parse(String(val));
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function isVerifiedStatus(status?: string): boolean {
+  const s = String(status || '').toUpperCase();
+  return s === 'VERIFIED' || s === 'APPROVED' || s === 'ACTIVE';
+}
 
 export default function AdminReferralManagement() {
   const { user } = useUser();
   const db = useFirestore();
-  const { data: candidates, loading } = useCollection<any>(db && user ? collection(db, 'candidates') : null);
+  const { toast } = useToast();
+
+  const vendorsQuery = useMemo(
+    () => (db && user ? query(collection(db, 'vendors'), limit(200)) : null),
+    [db, user]
+  );
+  const candidatesQuery = useMemo(
+    () => (db && user ? query(collection(db, 'candidates'), limit(200)) : null),
+    [db, user]
+  );
+
+  const { data: rawVendors, loading: vendorsLoading } = useCollection<any>(vendorsQuery);
+  const { data: candidates, loading: candLoading } = useCollection<any>(candidatesQuery);
+
+  const [activeTab, setActiveTab] = useState<'vendors' | 'agents'>('vendors');
   const [searchTerm, setSearchTerm] = useState('');
+  const [selectedVendor, setSelectedVendor] = useState<any | null>(null);
+  const [updatingId, setUpdatingId] = useState<string | null>(null);
 
-  const filteredCandidates = useMemo(() => {
-    return candidates?.filter((c: any) => 
-        c.name?.toLowerCase().includes(searchTerm.toLowerCase()) || 
-        c.candidateId?.toLowerCase().includes(searchTerm.toLowerCase())
-    ) || [];
-  }, [candidates, searchTerm]);
+  const candidateMap = useMemo(() => {
+    const map = new Map<string, any>();
+    (candidates || []).forEach((c) => {
+      if (c.uid) map.set(c.uid, c);
+      if (c.id) map.set(c.id, c);
+    });
+    return map;
+  }, [candidates]);
 
-  const netCommission = candidates?.reduce((s: number, r: any) => s + (r.totalEarnings || 0), 0) || 0;
+  const sortedVendors = useMemo(() => {
+    const list = [...(rawVendors || [])].sort(
+      (a, b) => parseDateMs(b.createdAt) - parseDateMs(a.createdAt)
+    );
+    const term = searchTerm.trim().toLowerCase();
+    if (!term) return list;
+    return list.filter((v) =>
+      [
+        v.shopName,
+        v.name,
+        v.ownerName,
+        v.mobile,
+        v.city,
+        v.address,
+        v.referredByCode,
+        v.referredByName,
+        v.sourceWebsite,
+        v.externalVendorId,
+      ]
+        .filter(Boolean)
+        .some((f) => String(f).toLowerCase().includes(term))
+    );
+  }, [rawVendors, searchTerm]);
+
+  const agentSummary = useMemo(() => {
+    const counts = new Map<string, { total: number; verified: number; external: number; commission: number }>();
+    (rawVendors || []).forEach((v) => {
+      const uid = v.candidateUid;
+      if (!uid) return;
+      const cur = counts.get(uid) || { total: 0, verified: 0, external: 0, commission: 0 };
+      cur.total += 1;
+      if (v.syncedFromExternal) cur.external += 1;
+      if (isVerifiedStatus(v.status)) {
+        cur.verified += 1;
+        cur.commission += Number(v.commission || 0);
+      }
+      counts.set(uid, cur);
+    });
+
+    const term = searchTerm.trim().toLowerCase();
+    return (candidates || [])
+      .map((c) => {
+        const refStats = counts.get(c.uid || c.id) || { total: 0, verified: 0, external: 0, commission: 0 };
+        return { ...c, refStats };
+      })
+      .filter((c) => {
+        if (!term) return true;
+        return [c.name, c.referralId, c.candidateId, c.email, c.city]
+          .filter(Boolean)
+          .some((f) => String(f).toLowerCase().includes(term));
+      })
+      .sort((a, b) => b.refStats.total - a.refStats.total);
+  }, [candidates, rawVendors, searchTerm]);
+
+  const stats = useMemo(() => {
+    const list = rawVendors || [];
+    const externalCount = list.filter((v) => v.syncedFromExternal).length;
+    const verifiedCount = list.filter((v) => isVerifiedStatus(v.status)).length;
+    const totalCommission = list.reduce(
+      (s, v) => s + (isVerifiedStatus(v.status) ? Number(v.commission || 0) : 0),
+      0
+    );
+    return {
+      totalVendors: list.length,
+      externalCount,
+      verifiedCount,
+      totalCommission,
+    };
+  }, [rawVendors]);
+
+  const handleUpdateVendorStatus = async (vendor: any, newStatus: 'Verified' | 'Rejected') => {
+    if (!db || !vendor?.id) return;
+    setUpdatingId(vendor.id);
+    try {
+      const wasVerified = isVerifiedStatus(vendor.status);
+      await updateDoc(doc(db, 'vendors', vendor.id), {
+        status: newStatus,
+        updatedAt: new Date().toISOString(),
+      });
+
+      // Credit agent wallet once when approving a previously unverified synced vendor
+      if (newStatus === 'Verified' && !wasVerified && vendor.candidateUid && !vendor.commissionCredited) {
+        const reward = Number(vendor.commission || 250);
+        await updateDoc(doc(db, 'candidates', vendor.candidateUid), {
+          walletBalance: increment(reward),
+          totalEarnings: increment(reward),
+        });
+        await updateDoc(doc(db, 'vendors', vendor.id), {
+          commissionCredited: true,
+        });
+      }
+
+      toast({
+        title: `Vendor ${newStatus}`,
+        description:
+          newStatus === 'Verified'
+            ? 'Vendor verified and agent commission updated.'
+            : 'Vendor referral marked as rejected.',
+      });
+      if (selectedVendor?.id === vendor.id) {
+        setSelectedVendor({ ...selectedVendor, status: newStatus });
+      }
+    } catch (err) {
+      console.error('Error updating vendor status:', err);
+      toast({ title: 'Update Failed', variant: 'destructive' });
+    } finally {
+      setUpdatingId(null);
+    }
+  };
+
+  const handleExportCsv = () => {
+    const headers = [
+      'Shop Name',
+      'Owner Name',
+      'Mobile',
+      'Email',
+      'Address',
+      'City',
+      'Referral ID Used',
+      'Referred By Agent',
+      'Source Website',
+      'Status',
+      'Commission',
+      'Date',
+    ];
+    const rows = sortedVendors.map((v) => {
+      const agent = candidateMap.get(v.candidateUid);
+      return [
+        `"${String(v.shopName || v.name || '').replace(/"/g, '""')}"`,
+        `"${String(v.ownerName || '').replace(/"/g, '""')}"`,
+        `"${String(v.mobile || '').replace(/"/g, '""')}"`,
+        `"${String(v.email || '').replace(/"/g, '""')}"`,
+        `"${String(v.fullFormattedAddress || v.address || '').replace(/"/g, '""')}"`,
+        `"${String(v.city || '').replace(/"/g, '""')}"`,
+        `"${String(v.referredByCode || v.referredByWorkerId || '').replace(/"/g, '""')}"`,
+        `"${String(v.referredByName || agent?.name || '').replace(/"/g, '""')}"`,
+        `"${String(v.sourceWebsite || 'Direct Portal').replace(/"/g, '""')}"`,
+        `"${String(v.status || 'Pending').replace(/"/g, '""')}"`,
+        Number(v.commission || 0),
+        v.createdAt ? new Date(parseDateMs(v.createdAt)).toLocaleDateString('en-IN') : '',
+      ];
+    });
+    const csv = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `admin-referral-vendors-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
 
   return (
-    <div className="space-y-12 pb-20 max-w-7xl mx-auto animate-in fade-in duration-700">
-      <header className="flex flex-col md:flex-row md:items-end justify-between gap-8">
-        <div className="space-y-3">
-           <Badge className="bg-pink-600 text-white border-none px-4 py-1 rounded-full font-black text-[10px] uppercase tracking-[0.3em] shadow-xl shadow-pink-600/20">Growth Auditor</Badge>
-           <h2 className="text-5xl font-black text-slate-900 tracking-tighter uppercase leading-[0.85]">Referral <br/> Analytics.</h2>
-           <p className="text-slate-500 font-medium text-lg max-w-2xl">Track network expansion nodes and commission disbursements from live database signals.</p>
+    <div className="space-y-10 pb-20 max-w-7xl mx-auto animate-in fade-in duration-700">
+      <header className="flex flex-col md:flex-row md:items-end justify-between gap-6">
+        <div className="space-y-2">
+          <Badge className="bg-pink-600 text-white border-none px-4 py-1 rounded-full font-black text-[10px] uppercase tracking-widest shadow-lg">
+            Live Referral Tracker
+          </Badge>
+          <h2 className="text-4xl lg:text-5xl font-black text-slate-900 tracking-tight uppercase leading-none">
+            REFERRAL VENDORS &amp; AGENTS
+          </h2>
+          <p className="text-slate-600 font-bold text-sm max-w-2xl">
+            Track every vendor who enters a job-partner&apos;s Referral ID on your external website, with full vendor details.
+          </p>
         </div>
-        <div className="flex gap-4 w-full md:w-auto">
-           <Button variant="outline" className="h-16 px-10 rounded-3xl border-4 font-black uppercase text-[10px] tracking-widest bg-white shadow-sm transition-all active:scale-95">
-              <Download className="mr-3 h-5 w-5 text-pink-600" /> Export Network Data
-           </Button>
+        <div className="flex flex-wrap gap-3">
+          <Button asChild className="h-12 px-6 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white font-black uppercase text-xs tracking-widest">
+            <Link href="/admin/multi-project">
+              <Link2 className="mr-2 h-4 w-4" /> Website Bridge Setup
+            </Link>
+          </Button>
+          <Button
+            variant="outline"
+            onClick={handleExportCsv}
+            disabled={sortedVendors.length === 0}
+            className="h-12 px-6 rounded-2xl border-2 font-black uppercase text-xs tracking-widest bg-white"
+          >
+            <Download className="mr-2 h-4 w-4 text-pink-600" /> Export CSV
+          </Button>
         </div>
       </header>
 
-      {/* Grid Stats */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-8">
-         <StatsCard label="Global Network" val={candidates?.length || 0} sub="Total Nodes" icon={Users} color="bg-indigo-50 text-indigo-600" />
-         <StatsCard label="Net Commission" val={`₹ ${(netCommission / 1000).toFixed(1)}K`} sub="Disbursed" icon={IndianRupee} color="bg-emerald-50 text-emerald-600" />
-         <StatsCard label="Active Promoters" val={candidates?.length || 0} sub="Verified Nodes" icon={Target} color="bg-pink-50 text-pink-600" />
-         <StatsCard label="Growth Signal" val="+24%" sub="Monthly Lift" icon={TrendingUp} color="bg-blue-50 text-blue-600" />
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
+        <StatsCard
+          label="Total Referred Vendors"
+          val={stats.totalVendors}
+          sub="Live Database"
+          icon={Store}
+          color="bg-indigo-50 text-indigo-600"
+        />
+        <StatsCard
+          label="External Website Syncs"
+          val={stats.externalCount}
+          sub="Via Referral Bridge"
+          icon={Globe}
+          color="bg-blue-50 text-blue-600"
+        />
+        <StatsCard
+          label="Verified Referrals"
+          val={stats.verifiedCount}
+          sub="Approved Vendors"
+          icon={CheckCircle2}
+          color="bg-emerald-50 text-emerald-600"
+        />
+        <StatsCard
+          label="Total Commission"
+          val={`₹ ${stats.totalCommission.toLocaleString('en-IN')}`}
+          sub="Verified Total"
+          icon={IndianRupee}
+          color="bg-pink-50 text-pink-600"
+        />
       </div>
 
-      {/* Main Ledger */}
-      <Card className="border-none shadow-sm rounded-[64px] overflow-hidden bg-white">
-        <CardHeader className="p-12 border-b border-slate-50 bg-slate-50/50 flex flex-col md:flex-row md:items-center justify-between gap-8">
-            <div className="relative max-w-lg w-full">
-                <Search className="absolute left-6 top-1/2 -translate-y-1/2 h-5 w-5 text-slate-400" />
-                <Input 
-                    value={searchTerm} 
-                    onChange={e => setSearchTerm(e.target.value)}
-                    placeholder="Search Referrer by Name or Node ID..." 
-                    className="h-16 pl-16 rounded-[28px] border-none bg-white font-bold shadow-inner focus-visible:ring-2 focus-visible:ring-pink-100 transition-all" 
-                />
+      <Card className="border-none shadow-sm rounded-[40px] overflow-hidden bg-white">
+        <CardHeader className="p-8 border-b border-slate-100 bg-slate-50/50 space-y-4">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+            <div className="flex items-center gap-2">
+              <Button
+                variant={activeTab === 'vendors' ? 'default' : 'outline'}
+                onClick={() => setActiveTab('vendors')}
+                className="rounded-xl font-black uppercase text-xs h-10"
+              >
+                <Store className="mr-2 h-4 w-4" /> Referred Vendors ({sortedVendors.length})
+              </Button>
+              <Button
+                variant={activeTab === 'agents' ? 'default' : 'outline'}
+                onClick={() => setActiveTab('agents')}
+                className="rounded-xl font-black uppercase text-xs h-10"
+              >
+                <Users className="mr-2 h-4 w-4" /> Agent Referral IDs ({agentSummary.length})
+              </Button>
             </div>
-            <div className="flex items-center gap-4">
-                <Button variant="outline" className="h-14 px-8 rounded-2xl border-4 font-black uppercase text-[10px] tracking-widest bg-white flex items-center gap-2">
-                    <Filter className="h-4 w-4 text-slate-400" /> Audit Filter
-                </Button>
+            <div className="relative max-w-md w-full">
+              <Search className="absolute left-4 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+              <Input
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                placeholder="Search vendor, shop, Referral ID, agent, or website..."
+                className="h-11 pl-11 rounded-2xl border-2 border-slate-200 bg-white font-bold"
+              />
             </div>
+          </div>
         </CardHeader>
+
         <CardContent className="p-0">
-          <Table>
-            <TableHeader className="bg-slate-50/50">
-              <TableRow className="border-slate-100 hover:bg-transparent">
-                <TableHead className="px-12 py-8 font-black uppercase text-[10px] tracking-[0.3em] text-slate-400">Referrer Node</TableHead>
-                <TableHead className="font-black uppercase text-[10px] tracking-[0.3em] text-slate-400 text-center">Status</TableHead>
-                <TableHead className="font-black uppercase text-[10px] tracking-[0.3em] text-slate-400 text-right">Total Earned</TableHead>
-                <TableHead className="text-right pr-12 font-black uppercase text-[10px] tracking-[0.3em] text-slate-400">Command</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {loading ? (
-                  <TableRow><TableCell colSpan={4} className="text-center py-40"><Loader2 className="animate-spin h-12 w-12 text-pink-600 mx-auto" /></TableCell></TableRow>
-              ) : filteredCandidates?.length === 0 ? (
-                  <TableRow><TableCell colSpan={4} className="text-center py-40 font-black uppercase text-slate-300">No network signals detected.</TableCell></TableRow>
-              ) : filteredCandidates?.map((r: any) => (
-                <ReferralRow 
-                  key={r.uid}
-                  name={r.name || 'Master Node'} 
-                  id={r.candidateId} 
-                  shopName={r.businessName}
-                  area={r.hometown || r.city}
-                  date={r.createdAt ? format(new Date(r.createdAt), 'dd MMM') : 'Recently'} 
-                  status={r.kycStatus === 'Verified' ? 'Verified' : r.kycStatus === 'Pending' ? 'Pending' : 'Rejected'} 
-                  amount={r.totalEarnings || 0} 
-                  photo={r.selfieUrl}
-                  uid={r.uid}
-                />
-              ))}
-            </TableBody>
-          </Table>
+          {activeTab === 'vendors' ? (
+            <div className="overflow-x-auto">
+              <Table>
+                <TableHeader className="bg-slate-50/70">
+                  <TableRow className="border-slate-100 hover:bg-transparent">
+                    <TableHead className="px-6 py-4 font-black uppercase text-[10px] tracking-widest text-slate-500">
+                      Vendor &amp; Shop
+                    </TableHead>
+                    <TableHead className="font-black uppercase text-[10px] tracking-widest text-slate-500">
+                      Referral ID &amp; Agent
+                    </TableHead>
+                    <TableHead className="font-black uppercase text-[10px] tracking-widest text-slate-500">
+                      Contact &amp; Address
+                    </TableHead>
+                    <TableHead className="font-black uppercase text-[10px] tracking-widest text-slate-500 text-center">
+                      Status
+                    </TableHead>
+                    <TableHead className="text-right pr-6 font-black uppercase text-[10px] tracking-widest text-slate-500">
+                      Actions
+                    </TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {vendorsLoading ? (
+                    <TableRow>
+                      <TableCell colSpan={5} className="text-center py-20">
+                        <Loader2 className="animate-spin h-10 w-10 text-pink-600 mx-auto" />
+                      </TableCell>
+                    </TableRow>
+                  ) : sortedVendors.length === 0 ? (
+                    <TableRow>
+                      <TableCell colSpan={5} className="text-center py-20 font-black uppercase text-slate-400">
+                        No referred vendors synced yet.
+                      </TableCell>
+                    </TableRow>
+                  ) : (
+                    sortedVendors.map((v) => {
+                      const agent = candidateMap.get(v.candidateUid);
+                      const verified = isVerifiedStatus(v.status);
+                      const rejected = String(v.status || '').toUpperCase() === 'REJECTED';
+                      const shop = v.shopName || v.name || 'Vendor';
+                      return (
+                        <TableRow key={v.id} className="hover:bg-slate-50/60 border-slate-100">
+                          <TableCell className="px-6 py-5">
+                            <div className="space-y-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <p className="text-sm font-black text-slate-900 uppercase">{shop}</p>
+                                {v.syncedFromExternal && (
+                                  <Badge className="bg-blue-100 text-blue-700 border-none text-[9px] font-black uppercase">
+                                    <Globe className="h-2.5 w-2.5 mr-1" /> External
+                                  </Badge>
+                                )}
+                              </div>
+                              {v.ownerName && v.ownerName !== shop && (
+                                <p className="text-xs font-bold text-slate-700">Owner: {v.ownerName}</p>
+                              )}
+                              <p className="text-[10px] font-bold text-slate-500 uppercase">
+                                {v.sourceWebsite || 'Direct Portal'} • {v.category || 'Vendor'}
+                              </p>
+                            </div>
+                          </TableCell>
+                          <TableCell>
+                            <Badge className="bg-indigo-100 text-indigo-700 border-none font-black text-[10px] uppercase">
+                              {v.referredByCode || v.referredByWorkerId || 'N/A'}
+                            </Badge>
+                            <p className="text-xs font-black text-slate-800 mt-1">
+                              {v.referredByName || agent?.name || 'Registered Agent'}
+                            </p>
+                          </TableCell>
+                          <TableCell>
+                            <p className="text-xs font-black text-slate-800 flex items-center gap-1.5">
+                              <Phone className="h-3 w-3 text-emerald-600" /> {v.mobile || 'N/A'}
+                            </p>
+                            <p className="text-xs font-bold text-slate-600 flex items-start gap-1.5 max-w-[220px] mt-0.5">
+                              <MapPin className="h-3 w-3 text-indigo-500 mt-0.5 shrink-0" />
+                              <span className="line-clamp-2">
+                                {v.fullFormattedAddress ||
+                                  [v.address, v.city, v.state, v.pincode].filter(Boolean).join(', ') ||
+                                  'Not Provided'}
+                              </span>
+                            </p>
+                          </TableCell>
+                          <TableCell className="text-center">
+                            <Badge
+                              className={cn(
+                                'rounded-full px-3 py-1 font-black text-[9px] uppercase border-none',
+                                verified
+                                  ? 'bg-emerald-100 text-emerald-700'
+                                  : rejected
+                                  ? 'bg-rose-100 text-rose-700'
+                                  : 'bg-amber-100 text-amber-700'
+                              )}
+                            >
+                              {v.status || 'Pending'}
+                            </Badge>
+                            <p className="text-xs font-black text-emerald-600 mt-1">
+                              ₹{Number(v.commission || 0).toLocaleString('en-IN')}
+                            </p>
+                          </TableCell>
+                          <TableCell className="text-right pr-6">
+                            <div className="flex items-center justify-end gap-2">
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                onClick={() => setSelectedVendor(v)}
+                                className="rounded-xl border-2 font-black text-[10px] uppercase"
+                              >
+                                <Eye className="h-3.5 w-3.5 mr-1" /> View
+                              </Button>
+                              {!verified && (
+                                <Button
+                                  size="sm"
+                                  disabled={updatingId === v.id}
+                                  onClick={() => handleUpdateVendorStatus(v, 'Verified')}
+                                  className="rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-[10px] uppercase"
+                                >
+                                  Approve
+                                </Button>
+                              )}
+                            </div>
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })
+                  )}
+                </TableBody>
+              </Table>
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <Table>
+                <TableHeader className="bg-slate-50/70">
+                  <TableRow className="border-slate-100 hover:bg-transparent">
+                    <TableHead className="px-6 py-4 font-black uppercase text-[10px] tracking-widest text-slate-500">
+                      Agent
+                    </TableHead>
+                    <TableHead className="font-black uppercase text-[10px] tracking-widest text-slate-500">
+                      Referral ID
+                    </TableHead>
+                    <TableHead className="font-black uppercase text-[10px] tracking-widest text-slate-500 text-center">
+                      Vendors Referred
+                    </TableHead>
+                    <TableHead className="font-black uppercase text-[10px] tracking-widest text-slate-500 text-center">
+                      External Syncs
+                    </TableHead>
+                    <TableHead className="text-right pr-6 font-black uppercase text-[10px] tracking-widest text-slate-500">
+                      Verified Commission
+                    </TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {candLoading ? (
+                    <TableRow>
+                      <TableCell colSpan={5} className="text-center py-20">
+                        <Loader2 className="animate-spin h-10 w-10 text-pink-600 mx-auto" />
+                      </TableCell>
+                    </TableRow>
+                  ) : agentSummary.length === 0 ? (
+                    <TableRow>
+                      <TableCell colSpan={5} className="text-center py-20 font-black uppercase text-slate-400">
+                        No registered agents found.
+                      </TableCell>
+                    </TableRow>
+                  ) : (
+                    agentSummary.map((agent) => (
+                      <TableRow key={agent.id || agent.uid} className="hover:bg-slate-50/60 border-slate-100">
+                        <TableCell className="px-6 py-5">
+                          <p className="text-sm font-black text-slate-900 uppercase">{agent.name || 'Partner'}</p>
+                          <p className="text-xs font-bold text-slate-500">{agent.email}</p>
+                        </TableCell>
+                        <TableCell>
+                          <Badge className="bg-indigo-100 text-indigo-700 border-none font-black text-xs uppercase">
+                            {agent.referralId || agent.candidateId || 'Pending'}
+                          </Badge>
+                        </TableCell>
+                        <TableCell className="text-center font-black text-slate-900 text-base">
+                          {agent.refStats.total}
+                        </TableCell>
+                        <TableCell className="text-center font-black text-blue-600 text-base">
+                          {agent.refStats.external}
+                        </TableCell>
+                        <TableCell className="text-right pr-6 font-black text-emerald-600 text-base">
+                          ₹ {agent.refStats.commission.toLocaleString('en-IN')}
+                        </TableCell>
+                      </TableRow>
+                    ))
+                  )}
+                </TableBody>
+              </Table>
+            </div>
+          )}
         </CardContent>
       </Card>
+
+      {/* Full Vendor Details Modal */}
+      <Dialog open={Boolean(selectedVendor)} onOpenChange={(open) => !open && setSelectedVendor(null)}>
+        <DialogContent className="max-w-2xl rounded-3xl p-6 sm:p-8 max-h-[90dvh] overflow-y-auto">
+          {selectedVendor && (
+            <div className="space-y-5">
+              <DialogHeader>
+                <DialogTitle className="text-2xl font-black text-slate-900 uppercase">
+                  {selectedVendor.shopName || selectedVendor.name || 'Vendor Details'}
+                </DialogTitle>
+                <DialogDescription className="font-bold text-slate-600">
+                  Full Vendor Profile received via Referral ID {selectedVendor.referredByCode || selectedVendor.referredByWorkerId}
+                </DialogDescription>
+              </DialogHeader>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                {[
+                  ['Vendor / Owner Name', selectedVendor.ownerName || selectedVendor.name],
+                  ['Shop / Business Name', selectedVendor.shopName || selectedVendor.name],
+                  ['Mobile', selectedVendor.mobile],
+                  ['Email', selectedVendor.email],
+                  ['Category', selectedVendor.category],
+                  ['Referral ID Used', selectedVendor.referredByCode || selectedVendor.referredByWorkerId],
+                  ['Referred By Agent', selectedVendor.referredByName || candidateMap.get(selectedVendor.candidateUid)?.name],
+                  ['Source Website', selectedVendor.sourceWebsite || 'Direct Portal'],
+                  ['External Vendor ID', selectedVendor.externalVendorId],
+                  ['Plan', selectedVendor.planName],
+                  ['City', selectedVendor.city],
+                  ['District', selectedVendor.district],
+                  ['State', selectedVendor.state],
+                  ['Pincode', selectedVendor.pincode],
+                  ['GPS', selectedVendor.gps],
+                  ['Status', selectedVendor.status || 'Pending'],
+                  ['Commission', `₹ ${Number(selectedVendor.commission || 0).toLocaleString('en-IN')}`],
+                  ['Synced At', selectedVendor.createdAt ? new Date(parseDateMs(selectedVendor.createdAt)).toLocaleString('en-IN') : 'Recent'],
+                ].map(([label, value]) => (
+                  <div key={String(label)} className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
+                    <p className="text-[10px] font-black uppercase text-slate-500">{label}</p>
+                    <p className="text-sm font-black text-slate-900 mt-0.5 break-words">{value || 'Not Provided'}</p>
+                  </div>
+                ))}
+              </div>
+              <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200">
+                <p className="text-[10px] font-black uppercase text-slate-500">Full Address</p>
+                <p className="text-sm font-black text-slate-900 mt-0.5">
+                  {selectedVendor.fullFormattedAddress ||
+                    [selectedVendor.address, selectedVendor.city, selectedVendor.district, selectedVendor.state, selectedVendor.pincode]
+                      .filter(Boolean)
+                      .join(', ') ||
+                    'Not Provided'}
+                </p>
+              </div>
+              {selectedVendor.notes && (
+                <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200">
+                  <p className="text-[10px] font-black uppercase text-slate-500">Notes</p>
+                  <p className="text-sm font-black text-slate-900 mt-0.5">{selectedVendor.notes}</p>
+                </div>
+              )}
+              <div className="flex items-center justify-end gap-3 pt-2">
+                <Button
+                  variant="outline"
+                  disabled={updatingId === selectedVendor.id}
+                  onClick={() => handleUpdateVendorStatus(selectedVendor, 'Rejected')}
+                  className="rounded-xl border-2 border-rose-200 text-rose-700 font-black uppercase text-xs"
+                >
+                  <X className="h-4 w-4 mr-1" /> Reject
+                </Button>
+                <Button
+                  disabled={updatingId === selectedVendor.id}
+                  onClick={() => handleUpdateVendorStatus(selectedVendor, 'Verified')}
+                  className="rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black uppercase text-xs"
+                >
+                  <CheckCircle2 className="h-4 w-4 mr-1" /> Approve &amp; Credit
+                </Button>
+              </div>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
 
-function ReferralRow({ name, id, shopName, area, date, status, amount, photo, uid }: any) {
-    return (
-        <TableRow className="hover:bg-slate-50/50 border-slate-100 transition-all duration-300 group">
-            <TableCell className="px-12 py-10">
-                <div className="flex items-center gap-6">
-                    <Avatar className="h-16 w-16 border-4 border-slate-50 shadow-sm group-hover:scale-110 transition-transform">
-                        <AvatarImage src={photo || `https://picsum.photos/seed/${uid}/200/200`} />
-                        <AvatarFallback className="font-black text-pink-600">{name?.[0] || 'U'}</AvatarFallback>
-                    </Avatar>
-                    <div>
-                        <div className="flex items-center gap-2">
-                           <p className="text-base font-black text-slate-900 uppercase leading-none">{shopName || name}</p>
-                           {shopName && <Badge className="bg-blue-50 text-blue-600 border-none text-[7px] font-black h-4 px-1.5 uppercase">Agency Node</Badge>}
-                        </div>
-                        <p className="text-[10px] font-bold text-slate-500 mt-1 flex items-center gap-1.5">
-                            <MapPin className="h-3 w-3 text-indigo-400" /> {area || "Location Node"}
-                        </p>
-                        <p className="text-[9px] font-bold text-slate-300 uppercase tracking-widest mt-1">Ref ID: {id} • {date}</p>
-                    </div>
-                </div>
-            </TableCell>
-            <TableCell className="text-center">
-                <Badge className={cn(
-                    "rounded-full px-4 py-1 font-black text-[8px] uppercase tracking-widest border-none shadow-sm",
-                    status === 'Verified' ? "bg-emerald-100 text-emerald-700" : 
-                    status === 'Pending' ? "bg-amber-100 text-amber-700" : "bg-red-100 text-red-700"
-                )}>
-                   <span className="flex items-center gap-1.5">
-                      {status === 'Verified' ? <CheckCircle2 className="h-3 w-3" /> : status === 'Pending' ? <Clock className="h-3 w-3" /> : <X className="h-3 w-3" />}
-                      {status}
-                   </span>
-                </Badge>
-            </TableCell>
-            <TableCell className="text-right">
-                <span className={cn("text-2xl font-black", amount > 0 ? "text-emerald-600" : "text-slate-300")}>₹ {amount.toLocaleString()}</span>
-            </TableCell>
-            <TableCell className="text-right pr-12">
-               <Button variant="ghost" size="icon" className="h-12 w-12 text-slate-300 hover:text-pink-600 hover:bg-pink-50 rounded-2xl transition-all active:scale-90" asChild>
-                  <Link href={`/admin/user-management?id=${uid}`}><ArrowUpRight className="h-6 w-6" /></Link>
-               </Button>
-            </TableCell>
-        </TableRow>
-    )
-}
-
 function StatsCard({ label, val, sub, icon: Icon, color }: any) {
-    return (
-        <Card className="border-none shadow-sm bg-white rounded-[48px] p-10 group hover:shadow-2xl transition-all duration-500">
-            <div className="flex items-center gap-6">
-                <div className={cn("h-16 w-16 rounded-[24px] flex items-center justify-center shadow-lg transition-transform group-hover:rotate-12", color)}>
-                    <Icon className="h-8 w-8" />
-                </div>
-                <div className="space-y-1">
-                    <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest">{label}</p>
-                    <p className="text-4xl font-black text-slate-900 tracking-tighter leading-none">{val}</p>
-                </div>
-            </div>
-            <div className="mt-8 pt-6 border-t border-slate-50">
-               <p className="text-[9px] font-black text-slate-400 uppercase tracking-widest flex items-center gap-2">
-                  <span className="h-1.5 w-1.5 bg-emerald-500 rounded-full"></span> {sub}
-               </p>
-            </div>
-        </Card>
-    )
+  return (
+    <Card className="border-none shadow-sm bg-white rounded-3xl p-6">
+      <div className="flex items-center gap-4">
+        <div className={cn('h-12 w-12 rounded-2xl flex items-center justify-center shadow-sm', color)}>
+          <Icon className="h-5 w-5" />
+        </div>
+        <div className="space-y-0.5 min-w-0">
+          <p className="text-[10px] font-black text-slate-500 uppercase tracking-widest truncate">{label}</p>
+          <p className="text-2xl font-black text-slate-900 tracking-tight truncate">{val}</p>
+        </div>
+      </div>
+      <div className="mt-4 pt-3 border-t border-slate-100">
+        <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest flex items-center gap-2">
+          <span className="h-1.5 w-1.5 bg-emerald-500 rounded-full" /> {sub}
+        </p>
+      </div>
+    </Card>
+  );
 }
