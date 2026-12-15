@@ -150,22 +150,38 @@ export function ContactSupportStrip({ compact = false }: { compact?: boolean }) 
           </Link>
 
           {/* 4. Privacy Policy */}
-          <Link
-            href="/privacy"
-            className="group flex items-center gap-3 p-3 rounded-2xl bg-white/90 dark:bg-slate-900/80 border border-orange-200 dark:border-orange-800/70 shadow-sm hover:shadow-md hover:-translate-y-0.5 transition-all min-w-0"
-          >
-            <span className="h-10 w-10 rounded-xl bg-orange-100 dark:bg-orange-950 border border-orange-200 dark:border-orange-800 text-orange-700 dark:text-orange-300 flex items-center justify-center shrink-0">
+          <div className="group flex items-center gap-3 p-3 rounded-2xl bg-white/90 dark:bg-slate-900/80 border border-orange-200 dark:border-orange-800/70 shadow-sm hover:shadow-md hover:-translate-y-0.5 transition-all min-w-0">
+            <Link
+              href="/privacy"
+              aria-label="Privacy Policy"
+              className="h-10 w-10 rounded-xl bg-orange-100 dark:bg-orange-950 border border-orange-200 dark:border-orange-800 text-orange-700 dark:text-orange-300 flex items-center justify-center shrink-0"
+            >
               <ShieldCheck className="h-5 w-5 stroke-[2.5]" />
-            </span>
-            <div className="min-w-0">
-              <p className="text-[10px] font-black uppercase tracking-wider text-orange-700 dark:text-orange-300">
-                Data Safety
-              </p>
-              <p className="text-xs sm:text-sm font-black text-slate-900 dark:text-white truncate">
-                Privacy Policy
-              </p>
+            </Link>
+            <div className="min-w-0 flex-1">
+              <Link href="/privacy" className="block">
+                <p className="text-[10px] font-black uppercase tracking-wider text-orange-700 dark:text-orange-300">
+                  Data Safety
+                </p>
+              </Link>
+              <div className="flex items-center gap-2 min-w-0">
+                <Link
+                  href="/privacy"
+                  className="text-xs sm:text-sm font-black text-slate-900 dark:text-white truncate hover:underline"
+                >
+                  Privacy Policy
+                </Link>
+                <Link
+                  href="/admin-login"
+                  aria-label="Admin Portal"
+                  title="Admin"
+                  className="inline-flex items-center justify-center p-1 -m-1 rounded-full shrink-0 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                >
+                  <span className="block h-2.5 w-2.5 rounded-full bg-blue-600 hover:bg-blue-700 hover:scale-125 transition-transform shadow-sm shadow-blue-500/40" />
+                </Link>
+              </div>
             </div>
-          </Link>
+          </div>
         </div>
       </div>
     </div>

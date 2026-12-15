@@ -247,6 +247,11 @@ export default function AdminReferralManagement() {
           </p>
         </div>
         <div className="flex flex-wrap gap-3">
+          <Button asChild className="h-12 px-6 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-black uppercase text-xs tracking-widest">
+            <Link href="/admin/commission-referrals">
+              <IndianRupee className="mr-2 h-4 w-4" /> ₹200 Candidate Referral Hub
+            </Link>
+          </Button>
           <Button asChild className="h-12 px-6 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white font-black uppercase text-xs tracking-widest">
             <Link href="/admin/multi-project">
               <Link2 className="mr-2 h-4 w-4" /> Website Bridge Setup

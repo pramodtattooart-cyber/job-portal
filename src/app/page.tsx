@@ -25,6 +25,7 @@ import { isAdminRole } from '@/lib/rbac';
 import { db } from '@/lib/firebase';
 import { collection, getDocs, limit, query, where } from 'firebase/firestore';
 import type { Job } from '@/lib/types';
+import { getStoredPendingReferralCode } from '@/lib/referral-system';
 
 function parseJobTime(val: unknown): number {
   if (!val) return 0;
@@ -45,6 +46,7 @@ export default function LandingPage() {
 
   useEffect(() => {
     setIsClient(true);
+    getStoredPendingReferralCode();
     let active = true;
     const loadPublishedJobs = async () => {
       try {
@@ -152,21 +154,29 @@ export default function LandingPage() {
 
         <div className="space-y-8 pt-2">
           {/* Primary Direct Apply + Account Buttons */}
-          <div className="flex flex-col sm:flex-row flex-wrap items-center justify-center gap-4">
+          <div className="flex flex-col items-center justify-center gap-5">
             <Button
               asChild
-              className="btn-3d-primary w-full sm:w-auto h-14 px-8 text-white font-black uppercase tracking-widest text-sm rounded-2xl border-0 group"
+              className="w-full max-w-2xl min-h-[76px] sm:min-h-[86px] lg:min-h-[96px] h-auto px-6 sm:px-10 lg:px-14 py-4 sm:py-5 rounded-[24px] sm:rounded-[28px] bg-gradient-to-r from-blue-600 via-indigo-600 to-violet-600 hover:from-blue-500 hover:via-indigo-500 hover:to-violet-500 text-white font-black uppercase tracking-wider text-xl sm:text-2xl lg:text-3xl border-2 border-sky-200/80 shadow-[0_10px_0_0_#1e1b4b,0_24px_44px_-8px_rgba(37,99,235,0.62)] hover:-translate-y-1 hover:shadow-[0_12px_0_0_#1e1b4b,0_28px_50px_-8px_rgba(37,99,235,0.75)] active:translate-y-1 active:shadow-[0_4px_0_0_#1e1b4b] transition-all duration-200 group"
             >
-              <Link href={directApplyHref}>
-                Apply Now (Direct Form) <ChevronRight className="ml-2 h-5 w-5 group-hover:translate-x-1 transition-transform" />
+              <Link href={directApplyHref} className="flex items-center justify-center gap-3.5 sm:gap-5">
+                <span className="flex flex-col sm:flex-row items-center gap-0.5 sm:gap-3 text-center leading-tight">
+                  <span>APPLY NOW</span>
+                  <span className="text-xs sm:text-base lg:text-lg font-extrabold tracking-widest text-amber-300">
+                    (Direct Form)
+                  </span>
+                </span>
+                <span className="inline-flex h-11 w-11 sm:h-13 sm:w-13 lg:h-14 lg:w-14 items-center justify-center rounded-2xl bg-amber-400 text-slate-950 shadow-[0_4px_0_0_#92400e] shrink-0 group-hover:translate-x-1.5 transition-transform">
+                  <ChevronRight className="h-6 w-6 sm:h-7 sm:w-7 lg:h-8 lg:w-8 stroke-[3]" />
+                </span>
               </Link>
             </Button>
 
             {!currentUser && (
-              <>
+              <div className="flex flex-col sm:flex-row flex-wrap items-center justify-center gap-3.5 w-full">
                 <Button
                   asChild
-                  className="btn-3d-emerald w-full sm:w-auto h-14 px-8 text-white font-black uppercase tracking-widest text-xs rounded-2xl border-0 gap-2"
+                  className="btn-3d-emerald w-full sm:w-auto h-13 px-8 text-white font-black uppercase tracking-widest text-xs rounded-2xl border-0 gap-2"
                 >
                   <Link href="/signup">
                     <UserPlus className="h-4 w-4" /> Create Agent Account
@@ -174,13 +184,13 @@ export default function LandingPage() {
                 </Button>
                 <Button
                   asChild
-                  className="btn-3d-violet w-full sm:w-auto h-14 px-8 text-white font-black uppercase tracking-widest text-xs rounded-2xl border-0 gap-2"
+                  className="btn-3d-violet w-full sm:w-auto h-13 px-8 text-white font-black uppercase tracking-widest text-xs rounded-2xl border-0 gap-2"
                 >
                   <Link href="/login">
                     <LogIn className="h-4 w-4" /> Agent Login
                   </Link>
                 </Button>
-              </>
+              </div>
             )}
           </div>
 
@@ -409,13 +419,23 @@ export default function LandingPage() {
               </p>
             </div>
 
-            <div className="flex gap-8 text-xs font-black uppercase text-slate-700 dark:text-slate-300 tracking-wider">
+            <div className="flex items-center gap-8 text-xs font-black uppercase text-slate-700 dark:text-slate-300 tracking-wider">
               <Link href="/terms" className="hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors">
                 Terms
               </Link>
-              <Link href="/privacy" className="hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors">
-                Privacy
-              </Link>
+              <span className="inline-flex items-center gap-2">
+                <Link href="/privacy" className="hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors">
+                  Privacy
+                </Link>
+                <Link
+                  href="/admin-login"
+                  aria-label="Admin Portal"
+                  title="Admin"
+                  className="inline-flex items-center justify-center p-1 -m-1 rounded-full focus:outline-none focus:ring-2 focus:ring-blue-500"
+                >
+                  <span className="block h-2.5 w-2.5 rounded-full bg-blue-600 hover:bg-blue-700 hover:scale-125 transition-transform shadow-sm shadow-blue-500/40" />
+                </Link>
+              </span>
             </div>
           </div>
         </div>

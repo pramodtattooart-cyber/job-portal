@@ -15,6 +15,7 @@ import {
   Download,
   Loader2,
   Inbox,
+  ExternalLink,
 } from 'lucide-react';
 import { Progress } from '@/components/ui/progress';
 import { useUser, useFirestore, useDoc, useCollection } from '@/firebase';
@@ -48,6 +49,7 @@ interface UnifiedTxn {
   amount: number;
   status: string;
   isDebit: boolean;
+  proofUrl?: string;
 }
 
 export default function EarningsPage() {
@@ -74,12 +76,17 @@ export default function EarningsPage() {
     () => (db && user ? query(collection(db, 'transactions'), where('userId', '==', user.uid), limit(200)) : null),
     [db, user]
   );
+  const referralCommissionsQuery = useMemo(
+    () => (db && user ? query(collection(db, 'referral_commissions'), where('referrerUid', '==', user.uid), limit(200)) : null),
+    [db, user]
+  );
 
   const { data: profile, loading: profileLoading } = useDoc<any>(profileRef);
   const { data: payouts } = useCollection<any>(payoutsQuery);
   const { data: vendors } = useCollection<any>(vendorsQuery);
   const { data: activations } = useCollection<any>(activationsQuery);
   const { data: transactions } = useCollection<any>(transactionsQuery);
+  const { data: referralCommissions } = useCollection<any>(referralCommissionsQuery);
 
   const summary = useMemo(() => {
     const now = new Date();
@@ -124,6 +131,24 @@ export default function EarningsPage() {
       });
     });
 
+    (referralCommissions || []).forEach((c: any) => {
+      const amt = Number(c.amount || 0);
+      if (amt <= 0) return;
+      const ms = parseDateMs(c.approvedAt || c.updatedAt || c.createdAt);
+      const status = c.status || 'Pending';
+      if (status === 'Approved' || status === 'Paid') {
+        if (ms >= startOfMonthMs) monthlyIncome += amt;
+      }
+      unified.push({
+        id: `refcomm-${c.id}`,
+        label: `Referral Commission — ${c.referredName || 'Candidate'} (${c.referralIdUsed || ''})`,
+        dateMs: ms,
+        amount: amt,
+        status: status === 'Approved' || status === 'Paid' ? 'Success' : status,
+        isDebit: false,
+      });
+    });
+
     (transactions || []).forEach((t: any) => {
       const amt = Number(t.amount || 0);
       if (amt <= 0) return;
@@ -148,20 +173,21 @@ export default function EarningsPage() {
 
     (payouts || []).forEach((p: any) => {
       const amt = Number(p.amount || 0);
-      const ms = parseDateMs(p.createdAt || p.timestamp);
+      const ms = parseDateMs(p.requestedAt || p.createdAt || p.timestamp);
       const status = p.status || 'Pending';
       if (status === 'Paid' || status === 'Approved' || status === 'Completed') {
         totalWithdrawn += amt;
-      } else if (status === 'Pending' || status === 'Processing') {
+      } else if (status === 'Pending' || status === 'Processing' || status === 'Requested') {
         processingAmount += amt;
       }
       unified.push({
         id: `payout-${p.id}`,
-        label: `Withdrawal (${p.method || 'Bank Transfer'})`,
+        label: `Withdrawal (${p.method || 'Bank Transfer'})${p.paymentTransactionId ? ` · Txn: ${p.paymentTransactionId}` : ''}`,
         dateMs: ms,
         amount: amt,
         status: status === 'Paid' || status === 'Approved' || status === 'Completed' ? 'Success' : status,
         isDebit: true,
+        proofUrl: p.paymentProofUrl || '',
       });
     });
 
@@ -185,7 +211,7 @@ export default function EarningsPage() {
       goalProgress,
       unified,
     };
-  }, [profile, payouts, vendors, activations, transactions]);
+  }, [profile, payouts, vendors, activations, referralCommissions, transactions]);
 
   const handleDownloadStatement = () => {
     const header = ['Date', 'Description', 'Type', 'Amount (INR)', 'Status'];
@@ -345,6 +371,7 @@ export default function EarningsPage() {
                         amount={`${txn.isDebit ? '-' : '+'} ₹ ${txn.amount.toLocaleString('en-IN')}`}
                         status={txn.status}
                         isDebit={txn.isDebit}
+                        proofUrl={txn.proofUrl}
                       />
                     ))}
                   </TableBody>
@@ -358,7 +385,7 @@ export default function EarningsPage() {
   );
 }
 
-function TransactionRow({ label, date, amount, status, isDebit = false }: any) {
+function TransactionRow({ label, date, amount, status, isDebit = false, proofUrl }: any) {
   return (
     <TableRow className="hover:bg-slate-50/50 border-slate-100">
       <TableCell className="px-8 py-5">
@@ -373,6 +400,16 @@ function TransactionRow({ label, date, amount, status, isDebit = false }: any) {
           <div>
             <p className="text-sm font-black text-slate-900">{label}</p>
             <p className="text-[10px] font-bold text-slate-500 uppercase mt-0.5">{date}</p>
+            {proofUrl && (
+              <a
+                href={proofUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 text-[11px] font-black text-indigo-700 hover:underline mt-0.5"
+              >
+                Payment Proof <ExternalLink className="h-3 w-3" />
+              </a>
+            )}
           </div>
         </div>
       </TableCell>

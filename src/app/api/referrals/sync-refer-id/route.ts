@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { verifyServerRequestAuth } from '@/lib/server-auth';
-import { getSecondaryAdmin } from '@/lib/firebase-admin';
+import { secondaryFirestore } from '@/lib/firebase-admin';
 
 const DUKAANGO_PROFILE_SOURCE_URL = 'https://dukaango.com/vendor-dashboard/profile';
 const REFER_ID_PATTERN = /^[A-Za-z0-9_-]{4,40}$/;
@@ -292,7 +292,7 @@ export async function POST(request: Request) {
 
   if (hasProjectB) {
     try {
-      const secondaryDb = getSecondaryAdmin().firestore();
+      const secondaryDb = secondaryFirestore();
       const collections = ['vendor_profiles', 'vendors', 'profiles', 'users'];
       const lookups: Array<{ field: string; value: string }> = [
         { field: 'uid', value: verifiedUid },

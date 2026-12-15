@@ -1,7 +1,7 @@
 export type PlatformRole = 'super_admin' | 'admin' | 'agent' | 'vendor' | 'user';
 
 export const SUPER_ADMIN_EMAILS = ['pramodtattooart@gmail.com'];
-export const ADMIN_EMAILS = ['pramodtattooart@gmail.com', 'admin@jobconnect.pro'];
+export const ADMIN_EMAILS = ['pramodtattooart@gmail.com'];
 
 export function isSuperAdminEmail(email?: string | null): boolean {
   if (!email) return false;
@@ -20,14 +20,17 @@ export function isAdminRole(role?: string | null): boolean {
 
 export function resolveAuthoritativeRole(params: {
   email?: string | null;
+  emailVerified?: boolean;
   hasAdminClaim?: boolean;
   storedRole?: string | null;
 }): PlatformRole {
   const email = (params.email || '').trim().toLowerCase();
-  if (isSuperAdminEmail(email)) return 'super_admin';
-  if (isAdminEmail(email) || params.hasAdminClaim) return 'admin';
+  const verified = params.emailVerified === true;
+  if (params.hasAdminClaim) return isSuperAdminEmail(email) ? 'super_admin' : 'admin';
+  if (verified && isSuperAdminEmail(email)) return 'super_admin';
+  if (verified && isAdminEmail(email)) return 'admin';
 
-  // Non-admins can NEVER self-escalate via storedRole
+  // Non-admins and unverified accounts can NEVER self-escalate via storedRole
   const stored = String(params.storedRole || '').toLowerCase();
   if (stored === 'vendor') return 'vendor';
   if (stored === 'user') return 'user';

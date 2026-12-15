@@ -19,7 +19,7 @@ export function getBridgeFirestore() {
 export function buildExternalCorsHeaders(request: Request): Record<string, string> {
   const headers: Record<string, string> = {
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-webhook-secret',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-webhook-secret, x-api-key',
     'Vary': 'Origin',
   };
 

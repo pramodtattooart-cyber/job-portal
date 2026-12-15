@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import crypto from 'crypto';
 import { z } from 'zod';
-import { doc, getDoc, setDoc } from 'firebase/firestore';
+import { doc, getDoc, increment, setDoc, writeBatch } from 'firebase/firestore';
 import { getBridgeFirestore, buildExternalCorsHeaders } from '@/lib/firestore-bridge';
 
 const CODE_REGEX = /^[A-Za-z0-9_-]{3,64}$/;
@@ -82,7 +82,10 @@ export async function POST(request: Request) {
       );
     }
 
-    const headerSecret = request.headers.get('x-webhook-secret')?.trim() || '';
+    const headerSecret =
+      request.headers.get('x-webhook-secret')?.trim() ||
+      request.headers.get('x-api-key')?.trim() ||
+      '';
     const authHeader = request.headers.get('authorization')?.trim() || '';
     const bearerSecret = authHeader.toLowerCase().startsWith('bearer ')
       ? authHeader.slice(7).trim()
@@ -209,8 +212,9 @@ export async function POST(request: Request) {
     const vendorDocId = `EXT_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
     const syncSignature = crypto
       .createHash('sha256')
-      .update(`${providedSecret}:${vendorDocId}`)
-      .digest('base64');
+      .update(`${providedSecret}:${vendorDocId}`, 'utf8')
+      .digest('hex')
+      .toUpperCase();
 
     const safeWebsite = sanitizeSafeHttpUrl(data.website);
     const safePhoto = sanitizeSafeHttpUrl(data.photoUrl);
@@ -265,6 +269,64 @@ export async function POST(request: Request) {
     };
 
     await setDoc(doc(db, 'vendors', vendorDocId), vendorPayload);
+
+    // Also mirror into workers/{candidateUid}/referred_vendors so the matched Agent's Dashboard
+    // live metric cards (Total Vendors Joined / Verified) and Referred Vendors List update immediately.
+    try {
+      const cleanWorkerId = candidateUid.replace(/[^a-zA-Z0-9_-]/g, '');
+      const cleanVendorId = (data.externalVendorId || vendorDocId)
+        .replace(/[^a-zA-Z0-9_-]/g, '_')
+        .slice(0, 120);
+      if (cleanWorkerId && cleanVendorId) {
+        const trackSig = crypto
+          .createHash('sha256')
+          .update(`${providedSecret}:${cleanWorkerId}:${cleanVendorId}`, 'utf8')
+          .digest('hex')
+          .toUpperCase();
+        const normalizedStatus: 'joined' | 'verified' =
+          data.status === 'Verified' || data.status === 'Active' ? 'verified' : 'joined';
+
+        const workerBatch = writeBatch(db);
+        const workerRef = doc(db, 'workers', cleanWorkerId);
+        const referredVendorRef = doc(db, 'workers', cleanWorkerId, 'referred_vendors', cleanVendorId);
+
+        workerBatch.set(referredVendorRef, {
+          vendor_id: cleanVendorId,
+          workerId: cleanWorkerId,
+          referral_id: matchedCode,
+          vendor_name: (vendorPayload.ownerName || vendorPayload.shopName || 'Vendor').slice(0, 160),
+          business_name: (vendorPayload.shopName || vendorPayload.ownerName || 'Shop').slice(0, 200),
+          phone: (vendorPayload.mobile || 'N/A').slice(0, 32),
+          status: normalizedStatus,
+          timestamp: nowIso,
+          joinedAt: nowIso,
+          ...(normalizedStatus === 'verified' ? { verifiedAt: nowIso } : {}),
+          updatedAt: nowIso,
+          syncSignature: trackSig,
+        });
+
+        workerBatch.set(
+          workerRef,
+          {
+            workerId: cleanWorkerId,
+            uid: cleanWorkerId,
+            referral_id: matchedCode,
+            ...(candidateId ? { candidateId: candidateId.slice(0, 64) } : {}),
+            ...(candidateName ? { name: candidateName.slice(0, 160) } : {}),
+            total_joined: increment(1),
+            total_verified: increment(normalizedStatus === 'verified' ? 1 : 0),
+            lastVendorId: cleanVendorId,
+            syncSignature: trackSig,
+            updatedAt: nowIso,
+          },
+          { merge: true }
+        );
+
+        await workerBatch.commit();
+      }
+    } catch {
+      // Non-blocking mirror (e.g., if externalVendorId already synced previously)
+    }
 
     return NextResponse.json(
       {

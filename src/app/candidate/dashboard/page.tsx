@@ -38,14 +38,35 @@ import {
   AlertCircle,
   Check,
   BookMarked,
+  Search,
+  ShoppingBag,
+  Wrench,
+  Hash,
+  QrCode,
+  Share2,
+  IndianRupee,
+  ArrowUpRight,
+  Users,
 } from 'lucide-react';
+import { QRCodeSVG } from 'qrcode.react';
 import { useDoc, useFirestore, useUser, useCollection } from '@/firebase';
 import { doc, collection, query, where, addDoc, increment, updateDoc, setDoc, getDoc, limit } from 'firebase/firestore';
 import { cn } from '@/lib/utils';
 import { useToast } from '@/hooks/use-toast';
 import Link from 'next/link';
 import { Label } from '@/components/ui/label';
-import { reserveUniqueReferId } from '@/lib/id-generator';
+import { reserveUniqueReferId, syncWorkerDocument } from '@/lib/id-generator';
+import {
+  DEFAULT_REFERRAL_CONFIG,
+  type ReferralCommissionConfig,
+} from '@/lib/referral-system';
+import {
+  ALL_BUSINESS_CATEGORY_GROUPS,
+  ALL_BUSINESS_CATEGORIES_FLAT,
+  CUSTOM_CATEGORY_VALUE,
+  getBusinessTypeForCategory,
+  type BusinessCategoryFilter,
+} from '@/lib/business-categories';
 
 function isVendorVerified(status?: string): boolean {
   const s = String(status || '').toUpperCase();
@@ -69,6 +90,24 @@ export default function CandidateDashboard() {
   const profileRef = useMemo(() => (db && authUser ? doc(db, 'candidates', authUser.uid) : null), [db, authUser]);
   const { data: profile, loading: profileLoading } = useDoc<any>(profileRef);
 
+  const workerRef = useMemo(() => (db && authUser ? doc(db, 'workers', authUser.uid) : null), [db, authUser]);
+  const { data: workerDoc, loading: workerDocLoading } = useDoc<any>(workerRef);
+
+  const referredVendorsQuery = useMemo(
+    () =>
+      db && authUser
+        ? query(collection(db, 'workers', authUser.uid, 'referred_vendors'), limit(200))
+        : null,
+    [db, authUser]
+  );
+  const { data: rawReferredVendors, loading: referredVendorsLoading } = useCollection<any>(referredVendorsQuery);
+
+  const referredVendors = useMemo(() => {
+    return [...(rawReferredVendors || [])].sort(
+      (a, b) => parseDateMs(b.joinedAt || b.timestamp) - parseDateMs(a.joinedAt || a.timestamp)
+    );
+  }, [rawReferredVendors]);
+
   const vendorsQuery = useMemo(
     () => (db && authUser ? query(collection(db, 'vendors'), where('candidateUid', '==', authUser.uid), limit(200)) : null),
     [db, authUser]
@@ -81,7 +120,38 @@ export default function CandidateDashboard() {
 
   const [vendorName, setVendorName] = useState('');
   const [vendorMobile, setVendorMobile] = useState('');
-  const [vendorCategory, setVendorCategory] = useState('Retail & Kirana QR');
+  const [vendorReferId, setVendorReferId] = useState('');
+  const [vendorBusinessType, setVendorBusinessType] = useState<BusinessCategoryFilter>('all');
+  const [categorySearch, setCategorySearch] = useState('');
+  const [vendorCategory, setVendorCategory] = useState('Kirana & General Store');
+  const [customVendorCategory, setCustomVendorCategory] = useState('');
+
+  const filteredCategoryGroups = useMemo(() => {
+    const q = categorySearch.trim().toLowerCase();
+    return ALL_BUSINESS_CATEGORY_GROUPS.filter((group) => {
+      if (vendorBusinessType !== 'all' && group.type !== vendorBusinessType) return false;
+      return true;
+    })
+      .map((group) => {
+        if (!q) return group;
+        const groupMatches = group.label.toLowerCase().includes(q);
+        const matchingItems = groupMatches
+          ? group.items
+          : group.items.filter((item) => item.toLowerCase().includes(q));
+        return { ...group, items: matchingItems };
+      })
+      .filter((group) => group.items.length > 0);
+  }, [vendorBusinessType, categorySearch]);
+
+  const filteredCategoryCount = useMemo(
+    () => filteredCategoryGroups.reduce((sum, g) => sum + g.items.length, 0),
+    [filteredCategoryGroups]
+  );
+
+  const selectedCategoryInFiltered = useMemo(() => {
+    if (vendorCategory === CUSTOM_CATEGORY_VALUE) return true;
+    return filteredCategoryGroups.some((g) => g.items.includes(vendorCategory));
+  }, [filteredCategoryGroups, vendorCategory]);
 
   const [isEditingBank, setIsEditingBank] = useState(false);
   const [savingBank, setSavingBank] = useState(false);
@@ -102,13 +172,100 @@ export default function CandidateDashboard() {
     upiId: '',
   });
 
+  const referralConfigRef = useMemo(
+    () => (db ? doc(db, 'site_settings', 'referral_commission_config') : null),
+    [db]
+  );
+  const { data: rawReferralConfig } = useDoc<any>(referralConfigRef);
+
+  const referralCommissionsQuery = useMemo(
+    () =>
+      db && authUser
+        ? query(collection(db, 'referral_commissions'), where('referrerUid', '==', authUser.uid), limit(250))
+        : null,
+    [db, authUser]
+  );
+  const { data: rawReferralCommissions } = useCollection<any>(referralCommissionsQuery);
+
+  const payoutsQuery = useMemo(
+    () =>
+      db && authUser
+        ? query(collection(db, 'payouts'), where('candidateUid', '==', authUser.uid), limit(100))
+        : null,
+    [db, authUser]
+  );
+  const { data: rawPayouts } = useCollection<any>(payoutsQuery);
+
+  const referralConfig: ReferralCommissionConfig = useMemo(() => {
+    if (!rawReferralConfig) return DEFAULT_REFERRAL_CONFIG;
+    return {
+      enabled: rawReferralConfig.enabled !== false,
+      commissionAmount: Number.isFinite(Number(rawReferralConfig.commissionAmount))
+        ? Number(rawReferralConfig.commissionAmount)
+        : 200,
+      minWithdrawalAmount: Number.isFinite(Number(rawReferralConfig.minWithdrawalAmount))
+        ? Number(rawReferralConfig.minWithdrawalAmount)
+        : 200,
+      requireRegistration: rawReferralConfig.requireRegistration !== false,
+      requireProfileVerified: rawReferralConfig.requireProfileVerified !== false,
+      requirePaymentApproved: rawReferralConfig.requirePaymentApproved !== false,
+    };
+  }, [rawReferralConfig]);
+
+  const [origin, setOrigin] = useState('');
+  const [copiedLink, setCopiedLink] = useState(false);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      setOrigin(window.location.origin);
+    }
+  }, []);
+
   const agentDisplayName = profile?.name || authUser?.displayName || authUser?.email?.split('@')[0] || 'Agent';
   const referralCode = useMemo(() => {
     if (profile?.referralId) return String(profile.referralId).trim().toUpperCase();
     if (profile?.candidateId) return String(profile.candidateId).trim().toUpperCase();
-    if (authUser?.uid) return `REF-${authUser.uid.slice(0, 6).toUpperCase()}`;
+    if (authUser?.uid) return `JCP${authUser.uid.slice(0, 5).toUpperCase()}`;
     return '';
   }, [profile, authUser]);
+
+  const personalReferralLink = useMemo(() => {
+    if (!referralCode) return '';
+    return origin ? `${origin}/signup?ref=${referralCode}` : `/signup?ref=${referralCode}`;
+  }, [origin, referralCode]);
+
+  const referralMetrics = useMemo(() => {
+    const comms = rawReferralCommissions || [];
+    const total = comms.length;
+    const successful = comms.filter((c) => ['Approved', 'Paid'].includes(String(c.status || ''))).length;
+    const rejected = comms.filter((c) => String(c.status || '') === 'Rejected').length;
+    const pending = Math.max(0, total - successful - rejected);
+
+    const approvedAmount = comms
+      .filter((c) => ['Approved', 'Paid'].includes(String(c.status || '')))
+      .reduce((sum, c) => sum + Number(c.amount || 0), 0);
+    const pendingAmount = comms
+      .filter((c) => ['Pending', 'Eligible', 'Held'].includes(String(c.status || '')))
+      .reduce((sum, c) => sum + Number(c.amount || 0), 0);
+
+    const processingWithdrawals = (rawPayouts || [])
+      .filter((p) => ['Pending', 'Requested', 'Processing'].includes(String(p.status || '')))
+      .reduce((sum, p) => sum + Number(p.amount || 0), 0);
+
+    const walletBalance = Number(profile?.walletBalance || 0);
+    const withdrawableBalance = Math.max(0, walletBalance - processingWithdrawals);
+    const totalEarnings = Math.max(Number(profile?.totalEarnings || 0), approvedAmount);
+
+    return {
+      total,
+      successful,
+      pending,
+      approvedAmount,
+      pendingAmount,
+      totalEarnings,
+      withdrawableBalance,
+    };
+  }, [rawReferralCommissions, rawPayouts, profile]);
 
   const workerId = profile?.candidateId ? String(profile.candidateId).trim().toUpperCase() : '';
   const agentUniqueId = workerId || (authUser?.uid ? `AGT-${authUser.uid.slice(0, 8).toUpperCase()}` : 'PENDING');
@@ -154,6 +311,18 @@ export default function CandidateDashboard() {
     }
   }, [profile]);
 
+  // Ensure workers/{uid} document exists & tracks active referral_id without touching counters
+  useEffect(() => {
+    if (!db || !authUser?.uid || !referralCode || workerDocLoading) return;
+    if (workerDoc && workerDoc.referral_id === referralCode) return;
+    syncWorkerDocument(db, {
+      uid: authUser.uid,
+      referralId: referralCode,
+      candidateId: workerId || undefined,
+      name: agentDisplayName,
+    });
+  }, [db, authUser?.uid, referralCode, workerId, agentDisplayName, workerDoc, workerDocLoading]);
+
   const handleCopyId = (value: string, label: string) => {
     if (!value) return;
     navigator.clipboard.writeText(value);
@@ -163,6 +332,33 @@ export default function CandidateDashboard() {
       title: `${label} Copied!`,
       description: `${value} कॉपी हो गया है। इसे Dukaango या वेंडर प्रोफाइल पर उपयोग करें।`,
     });
+  };
+
+  const handleCopyReferralLink = () => {
+    if (!personalReferralLink) return;
+    navigator.clipboard.writeText(personalReferralLink);
+    setCopiedLink(true);
+    setTimeout(() => setCopiedLink(false), 1800);
+    toast({
+      title: 'Referral Link Copied!',
+      description: `शेयर करें और हर योग्य रेफरल पर ₹${referralConfig.commissionAmount} कमाएं।`,
+    });
+  };
+
+  const handleShareReferralLink = () => {
+    if (!personalReferralLink) return;
+    const text = `Join JobConnect Pro with my Referral ID ${referralCode}: ${personalReferralLink}`;
+    if (typeof navigator !== 'undefined' && navigator.share) {
+      navigator
+        .share({
+          title: 'Join JobConnect Pro',
+          text,
+          url: personalReferralLink,
+        })
+        .catch(() => handleCopyReferralLink());
+    } else {
+      handleCopyReferralLink();
+    }
   };
 
   const handleCreateCleanReferId = async () => {
@@ -503,13 +699,43 @@ export default function CandidateDashboard() {
       return;
     }
 
+    const finalCategory =
+      vendorCategory === CUSTOM_CATEGORY_VALUE
+        ? customVendorCategory.trim().slice(0, 120)
+        : vendorCategory.trim().slice(0, 120);
+
+    if (!finalCategory) {
+      toast({
+        title: 'Category Required',
+        description: 'Please select a category or type your custom Selling / Service category.',
+        variant: 'destructive',
+      });
+      return;
+    }
+
+    const cleanVendorReferId = vendorReferId
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9_-]/g, '')
+      .slice(0, 64);
+
+    const resolvedBusinessType =
+      vendorBusinessType === 'selling'
+        ? 'Selling'
+        : vendorBusinessType === 'service'
+          ? 'Service'
+          : getBusinessTypeForCategory(finalCategory);
+
     try {
       const newVendor = {
-        name: vendorName.trim(),
-        shopName: vendorName.trim(),
-        ownerName: vendorName.trim(),
-        category: vendorCategory,
-        mobile: vendorMobile.trim(),
+        name: vendorName.trim().slice(0, 160),
+        shopName: vendorName.trim().slice(0, 160),
+        ownerName: vendorName.trim().slice(0, 160),
+        category: finalCategory,
+        businessType: resolvedBusinessType,
+        mobile: vendorMobile.trim().slice(0, 32),
+        vendorReferId: cleanVendorReferId,
+        externalVendorId: cleanVendorReferId,
         status: 'Verified',
         commission: 250,
         candidateUid: authUser.uid,
@@ -527,7 +753,15 @@ export default function CandidateDashboard() {
 
       setVendorName('');
       setVendorMobile('');
-      toast({ title: 'Vendor Added!', description: '+₹250 Commission Credited.' });
+      setVendorReferId('');
+      setCustomVendorCategory('');
+      setCategorySearch('');
+      toast({
+        title: 'Vendor Added!',
+        description: cleanVendorReferId
+          ? `Vendor Refer ID (${cleanVendorReferId}) linked • +₹250 Commission Credited.`
+          : '+₹250 Commission Credited.',
+      });
     } catch (err) {
       console.error('Error adding vendor:', err);
       toast({ title: 'Save Failed', variant: 'destructive' });
@@ -554,6 +788,15 @@ export default function CandidateDashboard() {
   const pendingCount = vendors.filter((v: any) => !isVendorVerified(v.status) && String(v.status || '').toUpperCase() !== 'REJECTED').length;
   const externalCount = vendors.filter((v: any) => v.syncedFromExternal).length;
   const livePerformancePct = vendors.length > 0 ? Math.round((verifiedCount / vendors.length) * 100) : 0;
+
+  const referredVerifiedFallback = referredVendors.filter(
+    (v: any) => String(v.status || '').toLowerCase() === 'verified'
+  ).length;
+  const totalVendorsJoined =
+    typeof workerDoc?.total_joined === 'number' ? workerDoc.total_joined : referredVendors.length;
+  const totalVendorsVerified =
+    typeof workerDoc?.total_verified === 'number' ? workerDoc.total_verified : referredVerifiedFallback;
+
   const stageUnlocked = profile?.kycStatus === 'Verified' || profile?.applicationStatus === 'Verified';
   const savedAccountNumber = profile?.accountNumber || profile?.bankAcc || '';
   const savedIfscCode = profile?.ifscCode || profile?.bankIfsc || '';
@@ -812,6 +1055,292 @@ export default function CandidateDashboard() {
                 <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
               )}
               <span>{referSyncFeedback.message}</span>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* CANDIDATE REFERRAL & ₹200 COMMISSION HUB */}
+      <Card className="box-3d-emerald rounded-3xl overflow-hidden border-2 border-emerald-200/90">
+        <CardContent className="p-5 sm:p-8 space-y-6">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-emerald-200/80 pb-5">
+            <div className="flex items-center gap-4">
+              <div className="w-13 h-13 rounded-2xl bg-gradient-to-br from-emerald-500 to-teal-600 text-white flex items-center justify-center shadow-lg shrink-0 border-2 border-white">
+                <Users className="w-6 h-6 stroke-[2.5]" />
+              </div>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight">
+                    Referral &amp; ₹{referralConfig.commissionAmount} Commission Program
+                  </h2>
+                  <Badge className="bg-emerald-600 text-white border-none text-[10px] font-black uppercase">
+                    ₹{referralConfig.commissionAmount} / Referral
+                  </Badge>
+                </div>
+                <p className="text-xs sm:text-sm font-bold text-slate-600 mt-0.5">
+                  अपना Referral Link या QR शेयर करें — जब रेफर किया गया कैंडिडेट वेरिफिकेशन और एडमिन अप्रूवल पूरा करे, ₹{referralConfig.commissionAmount} कमीशन पाएं।
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+              <Button
+                asChild
+                variant="outline"
+                className="h-11 px-4 rounded-xl bg-white hover:bg-emerald-50 text-emerald-800 border-2 border-emerald-300 font-black text-xs"
+              >
+                <Link href="/candidate/referral">
+                  View Referral History <ChevronRight className="w-4 h-4 ml-1" />
+                </Link>
+              </Button>
+              <Button
+                asChild
+                className="h-11 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs shadow-md"
+              >
+                <Link href="/candidate/withdraw">
+                  Request Withdrawal <ArrowUpRight className="w-4 h-4 ml-1" />
+                </Link>
+              </Button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-center">
+            <div className="lg:col-span-9 space-y-4">
+              <div className="rounded-2xl bg-white/95 border-2 border-emerald-200 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-[11px] font-black uppercase tracking-wider text-emerald-700">
+                    My Personal Referral Link
+                  </p>
+                  <p className="text-xs sm:text-sm font-mono font-bold text-slate-900 break-all select-all mt-1">
+                    {personalReferralLink || 'Generating link...'}
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-2 shrink-0">
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={handleCopyReferralLink}
+                    className="h-10 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-black text-xs"
+                  >
+                    {copiedLink ? <Check className="w-4 h-4 mr-1.5" /> : <Copy className="w-4 h-4 mr-1.5" />}
+                    {copiedLink ? 'Copied' : 'Copy Link'}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={handleShareReferralLink}
+                    className="h-10 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs"
+                  >
+                    <Share2 className="w-4 h-4 mr-1.5" /> Share Link
+                  </Button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+                <div className="rounded-2xl bg-white/95 border border-emerald-200 p-3.5">
+                  <p className="text-[10px] font-black uppercase text-slate-500">Total Referrals</p>
+                  <p className="text-xl font-black text-slate-900 mt-0.5 tabular-nums">
+                    {referralMetrics.total}
+                  </p>
+                </div>
+                <div className="rounded-2xl bg-white/95 border border-emerald-200 p-3.5">
+                  <p className="text-[10px] font-black uppercase text-slate-500">Successful</p>
+                  <p className="text-xl font-black text-emerald-700 mt-0.5 tabular-nums">
+                    {referralMetrics.successful}
+                  </p>
+                </div>
+                <div className="rounded-2xl bg-white/95 border border-amber-200 p-3.5">
+                  <p className="text-[10px] font-black uppercase text-slate-500">Pending</p>
+                  <p className="text-xl font-black text-amber-700 mt-0.5 tabular-nums">
+                    {referralMetrics.pending}
+                  </p>
+                </div>
+                <div className="rounded-2xl bg-white/95 border border-teal-200 p-3.5">
+                  <p className="text-[10px] font-black uppercase text-slate-500">Approved Comm.</p>
+                  <p className="text-xl font-black text-teal-700 mt-0.5 tabular-nums">
+                    ₹{referralMetrics.approvedAmount.toLocaleString('en-IN')}
+                  </p>
+                </div>
+                <div className="rounded-2xl bg-white/95 border border-blue-200 p-3.5">
+                  <p className="text-[10px] font-black uppercase text-slate-500">Total Earnings</p>
+                  <p className="text-xl font-black text-blue-700 mt-0.5 tabular-nums">
+                    ₹{referralMetrics.totalEarnings.toLocaleString('en-IN')}
+                  </p>
+                </div>
+                <div className="rounded-2xl bg-white/95 border border-indigo-200 p-3.5">
+                  <p className="text-[10px] font-black uppercase text-slate-500">Withdrawable</p>
+                  <p className="text-xl font-black text-indigo-700 mt-0.5 tabular-nums">
+                    ₹{referralMetrics.withdrawableBalance.toLocaleString('en-IN')}
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div className="lg:col-span-3 flex flex-col items-center justify-center rounded-2xl bg-white/95 border-2 border-emerald-200 p-4 text-center">
+              <p className="text-[10px] font-black uppercase tracking-wider text-slate-600 mb-2 flex items-center gap-1">
+                <QrCode className="w-3.5 h-3.5 text-emerald-600" /> Scan to Join
+              </p>
+              {personalReferralLink && (
+                <QRCodeSVG value={personalReferralLink} size={112} includeMargin />
+              )}
+              <p className="text-[11px] font-mono font-black text-indigo-700 mt-1.5">
+                {referralCode}
+              </p>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* LIVE REFERRAL METRICS: Total Vendors Joined & Total Vendors Verified */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-5 sm:gap-6">
+        <Card className="box-3d-amber rounded-3xl overflow-hidden border-2 border-amber-200/90">
+          <CardContent className="p-6 sm:p-8 flex items-center justify-between gap-4">
+            <div className="space-y-1.5 min-w-0">
+              <p className="text-xs font-black uppercase tracking-[0.18em] text-amber-800">
+                Total Vendors Joined
+              </p>
+              <p className="text-4xl sm:text-5xl font-black text-slate-950 tracking-tight tabular-nums">
+                {totalVendorsJoined.toLocaleString('en-IN')}
+              </p>
+              <p className="text-xs font-bold text-slate-600">
+                Live count synced via Dukaango Referral Webhook
+              </p>
+            </div>
+            <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-amber-500 to-orange-600 text-white flex items-center justify-center shadow-lg shrink-0">
+              <Store className="w-8 h-8 stroke-[2.4]" />
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card className="box-3d-emerald rounded-3xl overflow-hidden border-2 border-emerald-200/90">
+          <CardContent className="p-6 sm:p-8 flex items-center justify-between gap-4">
+            <div className="space-y-1.5 min-w-0">
+              <p className="text-xs font-black uppercase tracking-[0.18em] text-emerald-800">
+                Total Vendors Verified
+              </p>
+              <p className="text-4xl sm:text-5xl font-black text-slate-950 tracking-tight tabular-nums">
+                {totalVendorsVerified.toLocaleString('en-IN')}
+              </p>
+              <p className="text-xs font-bold text-slate-600">
+                {totalVendorsJoined > 0
+                  ? `${Math.round((totalVendorsVerified / totalVendorsJoined) * 100)}% verification conversion rate`
+                  : 'Verified vendor activations appear here live'}
+              </p>
+            </div>
+            <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-emerald-500 to-teal-600 text-white flex items-center justify-center shadow-lg shrink-0">
+              <CheckCircle2 className="w-8 h-8 stroke-[2.4]" />
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* REFERRED VENDORS LIST TABLE */}
+      <Card className="box-3d-global bg-white rounded-3xl overflow-hidden">
+        <CardContent className="p-5 sm:p-8 space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
+            <div className="flex items-center gap-3.5">
+              <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-emerald-600 to-sky-600 text-white flex items-center justify-center shadow-lg shrink-0">
+                <UserCheck className="w-6 h-6" />
+              </div>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-lg sm:text-xl font-black text-slate-900 uppercase tracking-tight">
+                    Referred Vendors List
+                  </h2>
+                  <Badge className="bg-slate-100 text-slate-800 border border-slate-200 font-black text-[10px] uppercase">
+                    {referredVendors.length} Synced
+                  </Badge>
+                </div>
+                <p className="text-xs font-bold text-slate-600 mt-0.5">
+                  Real-time list of vendors enrolled with your Refer ID ({referralCode || 'PENDING'})
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {referredVendorsLoading ? (
+            <div className="flex items-center justify-center py-10 gap-3 text-slate-500 font-bold text-sm">
+              <Loader2 className="w-5 h-5 animate-spin text-indigo-600" />
+              Loading referred vendors...
+            </div>
+          ) : referredVendors.length === 0 ? (
+            <div className="rounded-2xl bg-slate-50 border-2 border-dashed border-slate-200 p-8 text-center space-y-2">
+              <p className="text-sm font-black text-slate-800 uppercase">
+                No Referred Vendors Tracked Yet
+              </p>
+              <p className="text-xs font-bold text-slate-600 max-w-lg mx-auto">
+                Share your Refer ID (<span className="font-mono text-indigo-700">{referralCode || 'PENDING'}</span>) on Dukaango. As soon as a vendor joins or gets verified, they will appear here automatically.
+              </p>
+            </div>
+          ) : (
+            <div className="overflow-x-auto rounded-2xl border border-slate-200">
+              <table className="w-full text-left border-collapse min-w-[600px]">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200">
+                    <th className="py-3.5 px-4 text-[11px] font-black uppercase tracking-wider text-slate-600">
+                      Vendor Name
+                    </th>
+                    <th className="py-3.5 px-4 text-[11px] font-black uppercase tracking-wider text-slate-600">
+                      Business Name
+                    </th>
+                    <th className="py-3.5 px-4 text-[11px] font-black uppercase tracking-wider text-slate-600">
+                      Join Date
+                    </th>
+                    <th className="py-3.5 px-4 text-[11px] font-black uppercase tracking-wider text-slate-600 text-right">
+                      Status
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 bg-white">
+                  {referredVendors.map((rv: any) => {
+                    const isVerified = String(rv.status || '').toLowerCase() === 'verified';
+                    const joinMs = parseDateMs(rv.joinedAt || rv.timestamp);
+                    const joinDateLabel = joinMs
+                      ? new Date(joinMs).toLocaleDateString('en-IN', {
+                          day: '2-digit',
+                          month: 'short',
+                          year: 'numeric',
+                        })
+                      : 'Recent';
+                    return (
+                      <tr key={rv.id || rv.vendor_id} className="hover:bg-slate-50/80 transition-colors">
+                        <td className="py-3.5 px-4">
+                          <p className="text-sm font-black text-slate-900">{rv.vendor_name || 'Vendor'}</p>
+                          {rv.phone && (
+                            <p className="text-[11px] font-bold text-slate-500 mt-0.5 flex items-center gap-1">
+                              <Phone className="w-3 h-3 text-slate-400" /> {rv.phone}
+                            </p>
+                          )}
+                        </td>
+                        <td className="py-3.5 px-4 text-sm font-bold text-slate-800">
+                          {rv.business_name || '—'}
+                        </td>
+                        <td className="py-3.5 px-4 text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
+                          {joinDateLabel}
+                        </td>
+                        <td className="py-3.5 px-4 text-right">
+                          <span
+                            className={cn(
+                              'inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-black border',
+                              isVerified
+                                ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                                : 'bg-yellow-100 text-yellow-800 border-yellow-300'
+                            )}
+                          >
+                            <span
+                              className={cn(
+                                'w-1.5 h-1.5 rounded-full',
+                                isVerified ? 'bg-emerald-600' : 'bg-yellow-600'
+                              )}
+                            />
+                            {isVerified ? 'Verified' : 'Joined'}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
             </div>
           )}
         </CardContent>
@@ -1201,9 +1730,9 @@ export default function CandidateDashboard() {
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
             <form
               onSubmit={handleAddVendor}
-              className="lg:col-span-5 box-3d-global bg-white p-8 rounded-3xl space-y-6"
+              className="lg:col-span-5 box-3d-global bg-white p-6 sm:p-8 rounded-3xl space-y-5"
             >
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <Badge className="bg-sky-100 text-sky-800 border-none px-3 py-1 font-black uppercase text-[10px] tracking-widest">
                   DIRECT VENDOR ONBOARD
                 </Badge>
@@ -1212,39 +1741,164 @@ export default function CandidateDashboard() {
               <h3 className="text-2xl font-black text-slate-900 uppercase tracking-tight">Register New Vendor</h3>
 
               <div className="space-y-4">
-                <div className="space-y-2">
-                  <Label className="text-[10px] font-black uppercase text-slate-600 ml-1">Shop / Business Name *</Label>
+                <div className="space-y-1.5">
+                  <Label className="text-[10px] font-black uppercase text-slate-700 ml-1">
+                    Shop / Business Name *
+                  </Label>
                   <input
                     value={vendorName}
                     onChange={(e) => setVendorName(e.target.value)}
                     placeholder="Enter shop or business name"
-                    className="w-full h-13 bg-slate-50 border-2 border-slate-200 font-bold rounded-2xl px-4 text-sm outline-none focus:border-indigo-500"
+                    className="w-full h-12 bg-slate-50 border-2 border-slate-200 font-bold rounded-2xl px-4 text-sm text-slate-900 outline-none focus:border-indigo-500"
+                    required
                   />
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div className="space-y-2">
-                    <Label className="text-[10px] font-black uppercase text-slate-600 ml-1">Owner Mobile *</Label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                  <div className="space-y-1.5">
+                    <Label className="text-[10px] font-black uppercase text-slate-700 ml-1">
+                      Owner Mobile *
+                    </Label>
                     <input
                       value={vendorMobile}
                       onChange={(e) => setVendorMobile(e.target.value)}
                       placeholder="+91 XXXXX XXXXX"
-                      className="w-full h-13 bg-slate-50 border-2 border-slate-200 font-bold rounded-2xl px-4 text-sm outline-none focus:border-indigo-500"
+                      className="w-full h-12 bg-slate-50 border-2 border-slate-200 font-bold rounded-2xl px-4 text-sm text-slate-900 outline-none focus:border-indigo-500"
+                      required
                     />
                   </div>
-                  <div className="space-y-2">
-                    <Label className="text-[10px] font-black uppercase text-slate-600 ml-1">Category</Label>
-                    <select
-                      value={vendorCategory}
-                      onChange={(e) => setVendorCategory(e.target.value)}
-                      className="w-full h-13 px-4 rounded-2xl bg-slate-50 border-2 border-slate-200 text-sm font-bold outline-none focus:border-indigo-500"
-                    >
-                      <option>Retail &amp; Kirana QR</option>
-                      <option>Electronics POS</option>
-                      <option>Medical / Clinic</option>
-                      <option>Restaurant / Cafe</option>
-                    </select>
+                  <div className="space-y-1.5">
+                    <Label className="text-[10px] font-black uppercase text-indigo-700 ml-1 flex items-center gap-1">
+                      <Hash className="w-3 h-3" /> Vendor Refer ID (वेंडर रेफर आईडी)
+                    </Label>
+                    <input
+                      value={vendorReferId}
+                      onChange={(e) =>
+                        setVendorReferId(e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, ''))
+                      }
+                      maxLength={64}
+                      placeholder="e.g. VND-84920"
+                      className="w-full h-12 bg-indigo-50/70 border-2 border-indigo-200 font-mono font-black uppercase tracking-wider rounded-2xl px-4 text-sm text-indigo-950 placeholder:text-indigo-400 placeholder:font-sans placeholder:normal-case placeholder:tracking-normal outline-none focus:border-indigo-600"
+                    />
                   </div>
+                </div>
+
+                <div className="space-y-2.5 rounded-2xl bg-slate-50/90 border-2 border-slate-200 p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <Label className="text-[10px] font-black uppercase text-slate-700 ml-0.5">
+                      All Categories (Selling &amp; Services) *
+                    </Label>
+                    <span className="text-[10px] font-black uppercase text-indigo-700 bg-indigo-100 px-2 py-0.5 rounded-lg">
+                      {filteredCategoryCount} Categories
+                    </span>
+                  </div>
+
+                  {/* Selling / Service Filter Tabs */}
+                  <div className="grid grid-cols-3 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setVendorBusinessType('all')}
+                      className={cn(
+                        'h-9 rounded-xl text-[11px] font-black uppercase tracking-wide border-2 transition-all flex items-center justify-center gap-1',
+                        vendorBusinessType === 'all'
+                          ? 'bg-indigo-600 text-white border-indigo-700 shadow-sm'
+                          : 'bg-white text-slate-700 border-slate-200 hover:border-indigo-300'
+                      )}
+                    >
+                      All ({ALL_BUSINESS_CATEGORIES_FLAT.length}+)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setVendorBusinessType('selling');
+                        if (
+                          vendorCategory !== CUSTOM_CATEGORY_VALUE &&
+                          getBusinessTypeForCategory(vendorCategory) !== 'Selling'
+                        ) {
+                          const firstSelling = ALL_BUSINESS_CATEGORY_GROUPS.find((g) => g.type === 'selling')?.items[0];
+                          if (firstSelling) setVendorCategory(firstSelling);
+                        }
+                      }}
+                      className={cn(
+                        'h-9 rounded-xl text-[11px] font-black uppercase tracking-wide border-2 transition-all flex items-center justify-center gap-1',
+                        vendorBusinessType === 'selling'
+                          ? 'bg-emerald-600 text-white border-emerald-700 shadow-sm'
+                          : 'bg-white text-slate-700 border-slate-200 hover:border-emerald-300'
+                      )}
+                    >
+                      <ShoppingBag className="w-3.5 h-3.5 shrink-0" /> Selling
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setVendorBusinessType('service');
+                        if (
+                          vendorCategory !== CUSTOM_CATEGORY_VALUE &&
+                          getBusinessTypeForCategory(vendorCategory) !== 'Service'
+                        ) {
+                          const firstService = ALL_BUSINESS_CATEGORY_GROUPS.find((g) => g.type === 'service')?.items[0];
+                          if (firstService) setVendorCategory(firstService);
+                        }
+                      }}
+                      className={cn(
+                        'h-9 rounded-xl text-[11px] font-black uppercase tracking-wide border-2 transition-all flex items-center justify-center gap-1',
+                        vendorBusinessType === 'service'
+                          ? 'bg-amber-500 text-slate-950 border-amber-600 shadow-sm'
+                          : 'bg-white text-slate-700 border-slate-200 hover:border-amber-300'
+                      )}
+                    >
+                      <Wrench className="w-3.5 h-3.5 shrink-0" /> Services
+                    </button>
+                  </div>
+
+                  {/* Instant Category Search */}
+                  <div className="relative">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={categorySearch}
+                      onChange={(e) => setCategorySearch(e.target.value)}
+                      placeholder="Search any category (Kirana, Salon, Plumber, Doctor, Clothing...)"
+                      className="w-full h-10 pl-9 pr-3 rounded-xl bg-white border-2 border-slate-200 text-xs font-bold text-slate-900 placeholder:text-slate-400 outline-none focus:border-indigo-500"
+                    />
+                  </div>
+
+                  {/* Complete Categorized Select */}
+                  <select
+                    value={vendorCategory}
+                    onChange={(e) => setVendorCategory(e.target.value)}
+                    className="w-full h-12 px-3.5 rounded-xl bg-white border-2 border-slate-300 text-sm font-bold text-slate-900 outline-none focus:border-indigo-500"
+                  >
+                    {!selectedCategoryInFiltered && vendorCategory && (
+                      <option value={vendorCategory}>{vendorCategory}</option>
+                    )}
+                    {filteredCategoryGroups.map((group) => (
+                      <optgroup key={group.id} label={group.label}>
+                        {group.items.map((item) => (
+                          <option key={item} value={item}>
+                            {item}
+                          </option>
+                        ))}
+                      </optgroup>
+                    ))}
+                    <optgroup label="Other / Custom (Any World Business)">
+                      <option value={CUSTOM_CATEGORY_VALUE}>
+                        + Other / Custom Category (Type Your Own)
+                      </option>
+                    </optgroup>
+                  </select>
+
+                  {vendorCategory === CUSTOM_CATEGORY_VALUE && (
+                    <input
+                      type="text"
+                      value={customVendorCategory}
+                      onChange={(e) => setCustomVendorCategory(e.target.value)}
+                      placeholder="Enter any custom Selling or Service category *"
+                      maxLength={120}
+                      className="w-full h-11 px-3.5 rounded-xl bg-white border-2 border-indigo-400 text-sm font-bold text-slate-900 outline-none focus:border-indigo-600"
+                      required
+                    />
+                  )}
                 </div>
               </div>
 
@@ -1282,10 +1936,18 @@ export default function CandidateDashboard() {
                           <Store className="h-5 w-5" />
                         </div>
                         <div className="min-w-0">
-                          <p className="font-black text-sm text-slate-900 truncate uppercase">
-                            {v.shopName || v.name}
-                          </p>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <p className="font-black text-sm text-slate-900 truncate uppercase">
+                              {v.shopName || v.name}
+                            </p>
+                            {(v.vendorReferId || v.externalVendorId) && (
+                              <span className="px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-700 border border-indigo-200 font-mono font-black text-[10px] uppercase">
+                                ID: {v.vendorReferId || v.externalVendorId}
+                              </span>
+                            )}
+                          </div>
                           <p className="text-[11px] font-bold text-slate-500 truncate mt-0.5">
+                            {v.businessType ? `[${v.businessType}] ` : ''}
                             {v.category || 'Vendor'} • {v.mobile || 'N/A'}
                           </p>
                         </div>
@@ -1342,8 +2004,9 @@ export default function CandidateDashboard() {
                   ['Mobile Number', selectedVendor.mobile],
                   ['Email Address', selectedVendor.email],
                   ['Category', selectedVendor.category],
+                  ['Business Type', selectedVendor.businessType || 'Selling & Service'],
                   ['Source Website', selectedVendor.sourceWebsite || 'Direct Portal'],
-                  ['External Vendor ID', selectedVendor.externalVendorId],
+                  ['Vendor Refer ID', selectedVendor.vendorReferId || selectedVendor.externalVendorId],
                   ['Plan / Package', selectedVendor.planName],
                   ['GST Number', selectedVendor.gstNumber],
                   ['PAN Number', selectedVendor.panNumber],

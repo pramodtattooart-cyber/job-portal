@@ -6,12 +6,10 @@ import {
   collection,
   doc,
   setDoc,
-  updateDoc,
-  addDoc,
-  getDoc,
 } from 'firebase/firestore';
 import { useFirestore, useUser, useStorage, useCollection, useDoc } from '@/firebase';
 import { uploadMediaFile } from '@/lib/upload-media';
+import { adminSettleWithdrawal } from '@/lib/referral-system';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -234,68 +232,23 @@ export default function AdminPaymentsPage() {
   };
 
   const handleProcessPayout = async (payout: any, action: 'Paid' | 'Rejected') => {
-    if (!db) return;
+    if (!db || !user) return;
     setProcessingId(payout.id);
-    const nowIso = new Date().toISOString();
-
-    try {
-      await updateDoc(doc(db, 'payouts', payout.id), {
-        status: action,
-        processedAt: nowIso,
-        processedBy: user?.email || 'Admin',
-      });
-
-      if (action === 'Paid' && payout.candidateUid) {
-        const candRef = doc(db, 'candidates', payout.candidateUid);
-        const candSnap = await getDoc(candRef);
-        if (candSnap.exists()) {
-          const candData = candSnap.data();
-          const currentBal = Number(candData.walletBalance || 0);
-          const currentWithdrawn = Number(candData.withdrawnAmount || 0);
-          const amt = Number(payout.amount || 0);
-          await updateDoc(candRef, {
-            walletBalance: Math.max(0, currentBal - amt),
-            withdrawnAmount: currentWithdrawn + amt,
-            updatedAt: nowIso,
-          });
-        }
-
-        await addDoc(collection(db, 'transactions'), {
-          userId: payout.candidateUid,
-          userName: payout.candidateName || 'Agent',
-          type: 'payout',
-          title: `Bank/UPI Payout Released (${payout.method || 'Transfer'})`,
-          amount: Number(payout.amount || 0),
-          gateway: payout.method || 'Bank Transfer',
-          status: 'Paid',
-          referenceId: payout.id,
-          createdAt: nowIso,
-        });
-      }
-
-      if (payout.candidateUid) {
-        await addDoc(collection(db, 'notifications'), {
-          userId: payout.candidateUid,
-          title: action === 'Paid' ? 'Withdrawal Paid!' : 'Withdrawal Request Rejected',
-          message:
-            action === 'Paid'
-              ? `₹${Number(payout.amount || 0).toLocaleString()} has been transferred to ${payout.accountDetails || 'your account'}.`
-              : `Your withdrawal request of ₹${Number(payout.amount || 0).toLocaleString()} was rejected. Contact Help Center for details.`,
-          unread: true,
-          type: 'payout',
-          createdAt: nowIso,
-        });
-      }
-
+    const res = await adminSettleWithdrawal(db, {
+      payoutId: payout.id,
+      action,
+      adminUid: user.uid,
+      adminEmail: user.email || 'Admin',
+      paymentTransactionId: action === 'Paid' ? `PAY_${Date.now().toString(36).toUpperCase()}` : undefined,
+    });
+    setProcessingId(null);
+    if (res.ok) {
       toast({
         title: action === 'Paid' ? 'Payout Marked Paid!' : 'Payout Rejected',
         description: `₹${Number(payout.amount || 0).toLocaleString()} updated live for ${payout.candidateName || 'Agent'}.`,
       });
-    } catch (err) {
-      console.error('Error processing payout:', err);
-      toast({ title: 'Payout Action Failed', variant: 'destructive' });
-    } finally {
-      setProcessingId(null);
+    } else {
+      toast({ title: 'Payout Action Failed', description: res.error, variant: 'destructive' });
     }
   };
 

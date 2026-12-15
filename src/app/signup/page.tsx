@@ -7,18 +7,36 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage } from '@/components/ui/form';
 import { Card, CardDescription, CardTitle } from '@/components/ui/card';
-import { Diamond, Loader2, Smartphone, ShieldCheck, Mail, KeyRound, User, AlertCircle, UserPlus } from 'lucide-react';
+import {
+  Diamond,
+  Loader2,
+  Smartphone,
+  ShieldCheck,
+  Mail,
+  KeyRound,
+  User,
+  AlertCircle,
+  UserPlus,
+  Gift,
+  CheckCircle2,
+} from 'lucide-react';
 import Link from 'next/link';
 import { useVendorAuth } from '@/hooks/useVendorAuth';
-import { isAdminRole } from '@/lib/rbac';
+import { isAdminEmail, isAdminRole } from '@/lib/rbac';
 import { useRouter } from 'next/navigation';
 import { useState, useEffect } from 'react';
+import {
+  getStoredPendingReferralCode,
+  normalizeReferralCode,
+  storePendingReferralCode,
+} from '@/lib/referral-system';
 
 const signupSchema = z.object({
   ownerName: z.string().min(2, 'कृपया अपना पूरा नाम लिखें।'),
   phone: z.string().regex(/^\+?[0-9\s-]{10,15}$/, 'कृपया सही 10 अंकों का मोबाइल नंबर डालें।'),
   email: z.string().email('कृपया सही ईमेल पता दर्ज करें।'),
   password: z.string().min(6, 'पासवर्ड कम से कम 6 अक्षरों का होना चाहिए।'),
+  referralCode: z.string().max(64).optional(),
 });
 
 type SignupFormValues = z.infer<typeof signupSchema>;
@@ -27,6 +45,12 @@ export default function SignupPage() {
   const { signup, currentUser, loading, authError, clearAuthError } = useVendorAuth();
   const router = useRouter();
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [referrerStatus, setReferrerStatus] = useState<{
+    checking: boolean;
+    valid: boolean;
+    agentName?: string;
+    error?: string;
+  }>({ checking: false, valid: false });
 
   useEffect(() => {
     clearAuthError();
@@ -42,8 +66,59 @@ export default function SignupPage() {
 
   const form = useForm<SignupFormValues>({
     resolver: zodResolver(signupSchema),
-    defaultValues: { ownerName: '', phone: '', email: '', password: '' },
+    defaultValues: { ownerName: '', phone: '', email: '', password: '', referralCode: '' },
   });
+
+  // Auto-capture ?ref=JCP10001 from referral link or stored referral
+  useEffect(() => {
+    const captured = getStoredPendingReferralCode();
+    if (captured) {
+      form.setValue('referralCode', captured);
+    }
+  }, [form]);
+
+  const watchedReferral = form.watch('referralCode') || '';
+
+  useEffect(() => {
+    const clean = normalizeReferralCode(watchedReferral);
+    if (!clean || clean.length < 4) {
+      setReferrerStatus({ checking: false, valid: false });
+      return;
+    }
+
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      setReferrerStatus({ checking: true, valid: false });
+      try {
+        const res = await fetch(`/api/referrals/verify?code=${encodeURIComponent(clean)}`);
+        const json = await res.json().catch(() => ({}));
+        if (cancelled) return;
+        if (res.ok && json.valid) {
+          storePendingReferralCode(clean);
+          setReferrerStatus({
+            checking: false,
+            valid: true,
+            agentName: json.agentName || 'Verified Partner',
+          });
+        } else {
+          setReferrerStatus({
+            checking: false,
+            valid: false,
+            error: json.error || 'Referral ID not found.',
+          });
+        }
+      } catch {
+        if (!cancelled) {
+          setReferrerStatus({ checking: false, valid: false });
+        }
+      }
+    }, 350);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [watchedReferral]);
 
   useEffect(() => {
     if (authError?.code === 'auth/email-already-in-use') {
@@ -55,17 +130,28 @@ export default function SignupPage() {
   }, [authError, form]);
 
   const enteredEmail = form.watch('email');
-  const enteredName = form.watch('ownerName');
-  const previewNameTag = (enteredName || enteredEmail?.split('@')[0] || 'AGT')
-    .toUpperCase()
-    .replace(/[^A-Z]/g, '')
-    .padEnd(3, 'X')
-    .slice(0, 3);
 
   const onSubmit = async (data: SignupFormValues) => {
     clearAuthError();
+    if (isAdminEmail(data.email)) {
+      form.setError('email', {
+        type: 'manual',
+        message: 'यह ईमेल रिज़र्व्ड है। कृपया अपना सामान्य एजेंट ईमेल इस्तेमाल करें।',
+      });
+      return;
+    }
+
+    const cleanRef = normalizeReferralCode(data.referralCode);
+    if (cleanRef && referrerStatus.error && !referrerStatus.valid) {
+      form.setError('referralCode', {
+        type: 'manual',
+        message: referrerStatus.error,
+      });
+      return;
+    }
+
     setIsSubmitting(true);
-    const success = await signup(data);
+    const success = await signup({ ...data, referralCode: cleanRef });
     if (!success) {
       setIsSubmitting(false);
     }
@@ -89,22 +175,23 @@ export default function SignupPage() {
                 <Diamond className="h-8 w-8 text-white" />
               </div>
               <h3 className="text-4xl font-black tracking-tight leading-tight text-slate-900">
-                Create Your <br /> Agent Account
+                Create Your <br /> Partner Account
               </h3>
               <p className="text-slate-700 text-sm font-bold leading-relaxed">
-                अपना अकाउंट बनाएं — आपका यूनिक <strong>Refer ID</strong> और <strong>Agent ID</strong> अपने-आप तैयार हो जाएगा।
+                अपना अकाउंट बनाएं — आपका यूनिक <strong>Referral ID (JCP1000X)</strong> और{' '}
+                <strong>Personal Referral Link</strong> तुरंत तैयार हो जाएगा।
               </p>
 
               {/* Live Clean ID Preview */}
               <div className="rounded-3xl bg-white/95 border-2 border-sky-200 p-5 shadow-md space-y-2.5">
                 <p className="text-[11px] font-black uppercase tracking-widest text-sky-700">
-                  Auto-Generated Refer ID Preview
+                  Auto-Generated Referral ID Format
                 </p>
                 <p className="text-2xl font-mono font-black tracking-[0.14em] text-indigo-700">
-                  DG-{previewNameTag}-••••
+                  JCP1000X
                 </p>
                 <p className="text-xs font-semibold text-slate-600">
-                  अकाउंट बनते ही यह यूनिक Refer ID आपके प्रोफाइल और डैशबोर्ड पर लाइव हो जाएगा।
+                  अकाउंट बनते ही आपका यूनिक JCP Referral ID, QR Code और कमीशन डैशबोर्ड लाइव हो जाएगा।
                 </p>
               </div>
             </div>
@@ -112,7 +199,9 @@ export default function SignupPage() {
             <div className="relative z-10 p-4 bg-white/90 rounded-2xl border-2 border-emerald-200 shadow-sm">
               <div className="flex items-center gap-3 text-emerald-700">
                 <ShieldCheck className="h-5 w-5 shrink-0" />
-                <span className="text-xs font-black tracking-wide">Unique Collision-Free ID &amp; Verified Cloud Profile</span>
+                <span className="text-xs font-black tracking-wide">
+                  Unique Sequential ID &amp; Admin-Verified Commission
+                </span>
               </div>
             </div>
           </div>
@@ -225,30 +314,69 @@ export default function SignupPage() {
                   )}
                 />
 
-                <FormField
-                  control={form.control}
-                  name="password"
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel className="text-xs font-black uppercase text-slate-700 ml-1">
-                        Password (पासवर्ड • Min 6 chars) *
-                      </FormLabel>
-                      <FormControl>
-                        <div className="relative">
-                          <KeyRound className="absolute left-4 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
-                          <Input
-                            type="password"
-                            autoComplete="new-password"
-                            placeholder="••••••••"
-                            {...field}
-                            className="h-13 pl-11 rounded-2xl bg-white border-2 border-slate-200 font-bold text-slate-900"
-                          />
-                        </div>
-                      </FormControl>
-                      <FormMessage className="text-xs font-bold" />
-                    </FormItem>
-                  )}
-                />
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <FormField
+                    control={form.control}
+                    name="password"
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel className="text-xs font-black uppercase text-slate-700 ml-1">
+                          Password (पासवर्ड • Min 6) *
+                        </FormLabel>
+                        <FormControl>
+                          <div className="relative">
+                            <KeyRound className="absolute left-4 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                            <Input
+                              type="password"
+                              autoComplete="new-password"
+                              placeholder="••••••••"
+                              {...field}
+                              className="h-13 pl-11 rounded-2xl bg-white border-2 border-slate-200 font-bold text-slate-900"
+                            />
+                          </div>
+                        </FormControl>
+                        <FormMessage className="text-xs font-bold" />
+                      </FormItem>
+                    )}
+                  />
+
+                  <FormField
+                    control={form.control}
+                    name="referralCode"
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel className="text-xs font-black uppercase text-indigo-700 ml-1">
+                          Referral ID (Optional • e.g. JCP10001)
+                        </FormLabel>
+                        <FormControl>
+                          <div className="relative">
+                            <Gift className="absolute left-4 top-1/2 -translate-y-1/2 h-4 w-4 text-indigo-500" />
+                            <Input
+                              placeholder="JCP10001"
+                              {...field}
+                              onChange={(e) =>
+                                field.onChange(normalizeReferralCode(e.target.value))
+                              }
+                              className="h-13 pl-11 rounded-2xl bg-indigo-50/40 border-2 border-indigo-200 font-mono font-black uppercase text-slate-900"
+                            />
+                          </div>
+                        </FormControl>
+                        {referrerStatus.checking && (
+                          <p className="text-[11px] font-bold text-sky-700">Verifying referral ID...</p>
+                        )}
+                        {referrerStatus.valid && (
+                          <p className="text-[11px] font-black text-emerald-700 flex items-center gap-1">
+                            <CheckCircle2 className="h-3.5 w-3.5" /> Referred by: {referrerStatus.agentName}
+                          </p>
+                        )}
+                        {!referrerStatus.checking && referrerStatus.error && (
+                          <p className="text-[11px] font-bold text-rose-600">{referrerStatus.error}</p>
+                        )}
+                        <FormMessage className="text-xs font-bold" />
+                      </FormItem>
+                    )}
+                  />
+                </div>
 
                 <Button
                   type="submit"

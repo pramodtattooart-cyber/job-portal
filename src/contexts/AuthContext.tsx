@@ -10,15 +10,19 @@ import {
   signOut,
   onAuthStateChanged,
   GoogleAuthProvider,
+  EmailAuthProvider,
+  linkWithCredential,
   signInWithPopup,
   updatePassword,
   updateProfile,
   sendPasswordResetEmail,
+  sendEmailVerification,
 } from 'firebase/auth';
 import { doc, setDoc, getDoc } from 'firebase/firestore';
 import {
   ADMIN_EMAILS,
   isAdminEmail,
+  isAdminRole,
   resolveAuthoritativeRole,
   type PlatformRole,
 } from '@/lib/rbac';
@@ -27,6 +31,12 @@ import {
   ensureAccountIds,
   reserveUniqueReferId,
 } from '@/lib/id-generator';
+import {
+  clearStoredPendingReferralCode,
+  getStoredPendingReferralCode,
+  normalizeReferralCode,
+  registerCandidateReferralRelationship,
+} from '@/lib/referral-system';
 
 export { ADMIN_EMAILS, isAdminEmail };
 
@@ -42,9 +52,12 @@ interface AuthContextType {
   loading: boolean;
   login: (email: string, password: string) => Promise<boolean>;
   signup: (data: any) => Promise<boolean>;
-  signInWithGoogle: () => Promise<boolean>;
+  signInWithGoogle: (options?: { requireAdmin?: boolean }) => Promise<boolean>;
   resetPassword: (email: string) => Promise<boolean>;
-  logout: () => void;
+  sendVerificationEmail: () => Promise<boolean>;
+  refreshSession: () => Promise<boolean>;
+  setAdminPassword: (newPassword: string) => Promise<{ ok: boolean; message: string }>;
+  logout: (redirectTo?: string | null) => Promise<void>;
   updateCurrentUser: (updatedData: Partial<any>, showToast?: boolean) => void;
   domainError: string | null;
   authError: AuthErrorState | null;
@@ -84,6 +97,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
             const verifiedRole: PlatformRole = resolveAuthoritativeRole({
               email: firebaseUser.email,
+              emailVerified: Boolean(firebaseUser.emailVerified),
               hasAdminClaim,
             });
 
@@ -107,6 +121,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                   uid: firebaseUser.uid,
                   id: firebaseUser.uid,
                   role: verifiedRole,
+                  emailVerified: Boolean(firebaseUser.emailVerified),
                   ownerName: displayName,
                   businessName: firestoreData.businessName || '',
                   email: firebaseUser.email || '',
@@ -144,6 +159,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                   uid: firebaseUser.uid,
                   id: firebaseUser.uid,
                   role: verifiedRole,
+                  emailVerified: Boolean(firebaseUser.emailVerified),
                   ownerName: displayName,
                   email: firebaseUser.email || '',
                   status: 'Active',
@@ -157,6 +173,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                 uid: firebaseUser.uid,
                 id: firebaseUser.uid,
                 role: verifiedRole,
+                emailVerified: Boolean(firebaseUser.emailVerified),
                 ownerName: firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'User',
                 email: firebaseUser.email || '',
                 status: 'Active',
@@ -196,7 +213,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         await updateProfile(user, { displayName: cleanName });
 
         // Role is strictly derived from verified admin allowlist — never self-escalated
-        const role: PlatformRole = resolveAuthoritativeRole({ email: normalizedEmail });
+        const role: PlatformRole = resolveAuthoritativeRole({
+          email: normalizedEmail,
+          emailVerified: Boolean(user.emailVerified),
+        });
+
+        if (isAdminEmail(normalizedEmail) && !user.emailVerified) {
+          await sendEmailVerification(user).catch(() => {});
+        }
 
         const generatedCandId = buildCleanAgentId();
         const nowIso = new Date().toISOString();
@@ -225,12 +249,28 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           email: normalizedEmail,
           candidateId: generatedCandId,
         });
-        const generatedRefId = reserved.referId || `DG-${user.uid.slice(0, 6).toUpperCase()}`;
+        const generatedRefId = reserved.referId || `JCP${Math.floor(10001 + Math.random() * 89000)}`;
+
+        const incomingRefCode = normalizeReferralCode(data.referralCode || getStoredPendingReferralCode());
+        if (incomingRefCode && incomingRefCode !== generatedRefId) {
+          await registerCandidateReferralRelationship(db, {
+            referredUid: user.uid,
+            referredName: cleanName,
+            referredEmail: normalizedEmail,
+            referredPhone: (data.phone || '').trim(),
+            referralCode: incomingRefCode,
+            registrationCompleted: true,
+            profileVerified: false,
+            paymentApproved: false,
+          }).catch(() => {});
+          clearStoredPendingReferralCode();
+        }
 
         setCurrentUser({
           uid: user.uid,
           id: user.uid,
           role,
+          emailVerified: Boolean(user.emailVerified),
           ownerName: cleanName,
           businessName: profileData.businessName,
           email: normalizedEmail,
@@ -241,8 +281,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         });
 
         toast({
-          title: `Account Created! ID: ${generatedRefId}`,
-          description: `आपका अकाउंट और Refer ID (${generatedRefId}) सफलतापूर्वक बन गया है।`,
+          title: isAdminEmail(normalizedEmail)
+            ? 'Verification Link Sent to Admin Gmail!'
+            : `Account Created! ID: ${generatedRefId}`,
+          description: isAdminEmail(normalizedEmail)
+            ? 'कृपया अपने Gmail इनबॉक्स में भेजा गया वेरिफिकेशन लिंक क्लिक करें ताकि एडमिन पैनल अनलॉक हो सके।'
+            : `आपका अकाउंट और Refer ID (${generatedRefId}) सफलतापूर्वक बन गया है।`,
         });
         return true;
       } catch (error: any) {
@@ -283,7 +327,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           const docRef = doc(db, 'candidates', credential.user.uid);
           const docSnap = await getDoc(docRef);
           if (!docSnap.exists()) {
-            const role: PlatformRole = resolveAuthoritativeRole({ email: normalizedEmail });
+            const role: PlatformRole = resolveAuthoritativeRole({
+              email: normalizedEmail,
+              emailVerified: Boolean(credential.user.emailVerified),
+            });
             const displayName = credential.user.displayName || normalizedEmail.split('@')[0];
             const cleanCandId = buildCleanAgentId();
             await setDoc(docRef, {
@@ -354,80 +401,214 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [auth, toast]
   );
 
-  const signInWithGoogle = useCallback(async (): Promise<boolean> => {
-    const provider = new GoogleAuthProvider();
-    provider.setCustomParameters({ prompt: 'select_account' });
-    setDomainError(null);
-    setAuthError(null);
-
+  const sendVerificationEmail = useCallback(async (): Promise<boolean> => {
+    const user = auth.currentUser;
+    if (!user) return false;
     try {
-      const result = await signInWithPopup(auth, provider);
-      if (db && result.user) {
-        const docRef = doc(db, 'candidates', result.user.uid);
-        const docSnap = await getDoc(docRef);
-        if (!docSnap.exists()) {
-          const role: PlatformRole = resolveAuthoritativeRole({ email: result.user.email });
-          const displayName = result.user.displayName || result.user.email?.split('@')[0] || 'User';
-          const cleanCandId = buildCleanAgentId();
-          await setDoc(docRef, {
-            uid: result.user.uid,
-            role,
-            name: displayName,
-            email: result.user.email || '',
-            candidateId: cleanCandId,
-            kycStatus: 'Not Started',
-            walletBalance: 0,
-            totalEarnings: 0,
-            trainingProgress: 0,
-            createdAt: new Date().toISOString(),
-          });
-          await reserveUniqueReferId(db, {
-            uid: result.user.uid,
-            displayName,
-            email: result.user.email,
-            candidateId: cleanCandId,
-          }).catch(() => {});
-        }
-      }
-
-      toast({ title: 'Signed In with Google', description: `Welcome, ${result.user.displayName || 'User'}` });
+      await sendEmailVerification(user);
+      toast({
+        title: 'Verification Email Sent',
+        description: `वेरिफिकेशन लिंक ${user.email} पर भेज दिया गया है। इनबॉक्स या स्पैम फ़ोल्डर चेक करें।`,
+      });
       return true;
     } catch (error: any) {
-      const code = error?.code as string | undefined;
-      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-        return false;
-      }
-      if (code === 'auth/unauthorized-domain') {
-        const currentDomain = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
-        setDomainError(currentDomain);
-        const msg =
-          'इस डिफ़ॉल्ट डोमेन पर Google पॉपअप की जगह ऊपर दिया गया Email और Password साइन-अप / लॉगिन इस्तेमाल करें (बिना डोमेन सेटअप के तुरंत चलता है)।';
-        setAuthError({ code, message: msg });
-        toast({ title: 'Email & Password Login Use Karein', description: msg, variant: 'destructive' });
-      } else {
-        setAuthError({ code, message: 'Google sign-in failed. Please use Email & Password sign-in above.' });
-        toast({ title: 'Google Sign-In Failed', description: 'Please use Email & Password above.', variant: 'destructive' });
-      }
+      const msg =
+        error?.code === 'auth/too-many-requests'
+          ? 'कृपया थोड़ी देर प्रतीक्षा करें — वेरिफिकेशन ईमेल पहले ही भेजा जा चुका है।'
+          : 'वेरिफिकेशन ईमेल नहीं भेजा जा सका। कृपया थोड़ी देर बाद कोशिश करें।';
+      setAuthError({ code: error?.code, message: msg });
+      toast({ title: 'Verification Failed', description: msg, variant: 'destructive' });
       return false;
     }
-  }, [auth, db, toast]);
+  }, [auth, toast]);
 
-  const logout = useCallback(async () => {
+  const refreshSession = useCallback(async (): Promise<boolean> => {
+    const user = auth.currentUser;
+    if (!user) return false;
     try {
-      if (typeof window !== 'undefined') {
-        sessionStorage.removeItem(SETTINGS_UNLOCKED_KEY);
-      }
-      if (auth.currentUser) {
-        await signOut(auth);
-      }
-      setCurrentUser(null);
-      setAuthError(null);
-      router.push('/login');
+      await user.reload();
+      const tokenRes = await user.getIdTokenResult(true);
+      const hasAdminClaim = Boolean(tokenRes?.claims?.admin === true);
+      const verifiedRole = resolveAuthoritativeRole({
+        email: user.email,
+        emailVerified: Boolean(user.emailVerified),
+        hasAdminClaim,
+      });
+      setCurrentUser((prev: any) =>
+        prev
+          ? {
+              ...prev,
+              role: verifiedRole,
+              emailVerified: Boolean(user.emailVerified),
+            }
+          : prev
+      );
+      return isAdminRole(verifiedRole);
     } catch (error) {
-      console.error('Logout error:', error);
-      toast({ title: 'Logout Failed', variant: 'destructive' });
+      console.error('Failed to refresh session:', error);
+      return false;
     }
-  }, [auth, router, toast]);
+  }, [auth]);
+
+  const setAdminPassword = useCallback(
+    async (newPassword: string): Promise<{ ok: boolean; message: string }> => {
+      const user = auth.currentUser;
+      if (!user || !user.email) {
+        return { ok: false, message: 'Please sign in as Admin first.' };
+      }
+      if (newPassword.length < 8) {
+        return { ok: false, message: 'पासवर्ड कम से कम 8 अक्षरों का होना चाहिए।' };
+      }
+      try {
+        const hasPasswordProvider = user.providerData.some((p) => p.providerId === 'password');
+        if (hasPasswordProvider) {
+          await updatePassword(user, newPassword);
+        } else {
+          const cred = EmailAuthProvider.credential(user.email, newPassword);
+          await linkWithCredential(user, cred);
+        }
+        toast({
+          title: 'Admin Password Saved!',
+          description: 'अब आप अपने Admin Email और इस नए पासवर्ड से कभी भी लॉगिन कर सकते हैं।',
+        });
+        return { ok: true, message: 'Admin password updated successfully.' };
+      } catch (error: any) {
+        const code = error?.code as string | undefined;
+        let message = 'पासवर्ड सेव नहीं हो सका। कृपया दोबारा प्रयास करें।';
+        if (code === 'auth/requires-recent-login') {
+          message =
+            'सुरक्षा के लिए कृपया एक बार Sign Out करके दोबारा Sign In करें, फिर नया पासवर्ड सेट करें।';
+        } else if (code === 'auth/weak-password') {
+          message = 'कृपया मजबूत पासवर्ड चुनें (कम से कम 8 अक्षर, अंक और सिंबल)।';
+        } else if (code === 'auth/provider-already-linked') {
+          try {
+            await updatePassword(user, newPassword);
+            toast({
+              title: 'Admin Password Updated!',
+              description: 'आपका नया एडमिन पासवर्ड सफलतापूर्वक अपडेट हो गया है।',
+            });
+            return { ok: true, message: 'Admin password updated successfully.' };
+          } catch {
+            message = 'कृपया दोबारा लॉगिन करके पासवर्ड अपडेट करें।';
+          }
+        }
+        toast({ title: 'Password Update Failed', description: message, variant: 'destructive' });
+        return { ok: false, message };
+      }
+    },
+    [auth, toast]
+  );
+
+  const signInWithGoogle = useCallback(
+    async (options?: { requireAdmin?: boolean }): Promise<boolean> => {
+      const provider = new GoogleAuthProvider();
+      provider.setCustomParameters({ prompt: 'select_account' });
+      setDomainError(null);
+      setAuthError(null);
+
+      try {
+        const result = await signInWithPopup(auth, provider);
+        const signedEmail = (result.user.email || '').trim().toLowerCase();
+
+        if (options?.requireAdmin && !isAdminEmail(signedEmail)) {
+          await signOut(auth).catch(() => {});
+          setCurrentUser(null);
+          const deniedMsg =
+            'एक्सेस अस्वीकृत! केवल अधिकृत एडमिन अकाउंट ही एडमिन पैनल ओपन कर सकता है।';
+          setAuthError({ code: 'auth/admin-denied', message: deniedMsg });
+          toast({ title: 'Admin Access Denied', description: deniedMsg, variant: 'destructive' });
+          return false;
+        }
+
+        if (db && result.user) {
+          const docRef = doc(db, 'candidates', result.user.uid);
+          const docSnap = await getDoc(docRef);
+          if (!docSnap.exists()) {
+            const role: PlatformRole = resolveAuthoritativeRole({
+              email: result.user.email,
+              emailVerified: Boolean(result.user.emailVerified),
+            });
+            const displayName = result.user.displayName || result.user.email?.split('@')[0] || 'User';
+            const cleanCandId = buildCleanAgentId();
+            await setDoc(docRef, {
+              uid: result.user.uid,
+              role,
+              name: displayName,
+              email: result.user.email || '',
+              candidateId: cleanCandId,
+              kycStatus: 'Not Started',
+              walletBalance: 0,
+              totalEarnings: 0,
+              trainingProgress: 0,
+              createdAt: new Date().toISOString(),
+            });
+            const reservedGoogle = await reserveUniqueReferId(db, {
+              uid: result.user.uid,
+              displayName,
+              email: result.user.email,
+              candidateId: cleanCandId,
+            }).catch(() => ({ ok: false, referId: '' }));
+            const googleRefCode = getStoredPendingReferralCode();
+            if (googleRefCode && googleRefCode !== reservedGoogle?.referId) {
+              await registerCandidateReferralRelationship(db, {
+                referredUid: result.user.uid,
+                referredName: displayName,
+                referredEmail: result.user.email || '',
+                referralCode: googleRefCode,
+                registrationCompleted: true,
+                profileVerified: false,
+                paymentApproved: false,
+              }).catch(() => {});
+              clearStoredPendingReferralCode();
+            }
+          }
+        }
+
+        toast({ title: 'Signed In with Google', description: `Welcome, ${result.user.displayName || 'User'}` });
+        return true;
+      } catch (error: any) {
+        const code = error?.code as string | undefined;
+        if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+          return false;
+        }
+        if (code === 'auth/unauthorized-domain') {
+          const currentDomain = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+          setDomainError(currentDomain);
+          const msg =
+            'इस डोमेन पर Google पॉपअप की जगह ऊपर दिया गया Email और Password लॉगिन इस्तेमाल करें।';
+          setAuthError({ code, message: msg });
+          toast({ title: 'Email & Password Login Use Karein', description: msg, variant: 'destructive' });
+        } else {
+          setAuthError({ code, message: 'Google sign-in failed. Please use Email & Password sign-in above.' });
+          toast({ title: 'Google Sign-In Failed', description: 'Please use Email & Password above.', variant: 'destructive' });
+        }
+        return false;
+      }
+    },
+    [auth, db, toast]
+  );
+
+  const logout = useCallback(
+    async (redirectTo: string | null = '/login') => {
+      try {
+        if (typeof window !== 'undefined') {
+          sessionStorage.removeItem(SETTINGS_UNLOCKED_KEY);
+        }
+        if (auth.currentUser) {
+          await signOut(auth);
+        }
+        setCurrentUser(null);
+        setAuthError(null);
+        if (redirectTo) {
+          router.push(redirectTo);
+        }
+      } catch (error) {
+        console.error('Logout error:', error);
+        toast({ title: 'Logout Failed', variant: 'destructive' });
+      }
+    },
+    [auth, router, toast]
+  );
 
   const updateCurrentUser = useCallback(
     (updatedData: Partial<any>, showToast: boolean = true) => {
@@ -470,6 +651,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         signup,
         signInWithGoogle,
         resetPassword,
+        sendVerificationEmail,
+        refreshSession,
+        setAdminPassword,
         logout,
         updateCurrentUser,
         domainError,

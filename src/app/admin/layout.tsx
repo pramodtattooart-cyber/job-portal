@@ -29,8 +29,14 @@ export default function AdminLayout({ children }: { children: ReactNode }) {
     }
 
     if (isAdminEmail(user.email)) {
-      setHasAdminClaim(true);
+      if (user.emailVerified) {
+        setHasAdminClaim(true);
+        setCheckingClaims(false);
+        return;
+      }
+      setHasAdminClaim(false);
       setCheckingClaims(false);
+      router.replace('/admin-login');
       return;
     }
 
@@ -78,7 +84,9 @@ export default function AdminLayout({ children }: { children: ReactNode }) {
   }
 
   const isAuthorizedAdmin = Boolean(
-    user && (isAdminEmail(user.email) || hasAdminClaim) && isAdminRole(currentUser?.role || (hasAdminClaim ? 'admin' : 'agent'))
+    user &&
+      ((isAdminEmail(user.email) && user.emailVerified) || hasAdminClaim) &&
+      isAdminRole(currentUser?.role || (hasAdminClaim ? 'admin' : 'agent'))
   );
 
   if (!isAuthorizedAdmin) {

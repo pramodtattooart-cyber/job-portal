@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getSecondaryAdmin } from '@/lib/firebase-admin';
+import { isSecondaryConfigured, secondaryFirestore } from '@/lib/firebase-admin';
 import { verifyServerRequestAuth } from '@/lib/server-auth';
 
 /**
@@ -16,7 +16,19 @@ export async function GET(request: Request) {
       );
     }
 
-    const secondaryDb = getSecondaryAdmin().firestore();
+    if (!isSecondaryConfigured()) {
+      return NextResponse.json(
+        {
+          success: false,
+          bridge: 'Not Configured',
+          projectBStatus: 'Disconnected',
+          error: 'Secondary Firebase Project B credentials are not configured on the server.',
+        },
+        { status: 503 }
+      );
+    }
+
+    const secondaryDb = secondaryFirestore();
     const systemSnap = await secondaryDb.collection('system').doc('status').get();
 
     return NextResponse.json({

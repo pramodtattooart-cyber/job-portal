@@ -1,9 +1,9 @@
 
 'use client';
 
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useFirestore, useCollection, useUser } from '@/firebase';
-import { collection, doc, updateDoc, deleteDoc } from 'firebase/firestore';
+import { collection, doc, limit, query, updateDoc, deleteDoc } from 'firebase/firestore';
 import type { Vendor } from '@/lib/types';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -28,9 +28,13 @@ import { Label } from '@/components/ui/label';
 import Link from 'next/link';
 
 export default function VendorControlPage() {
-  const { user } = useUser();
+  const { user, loading: authLoading } = useUser();
   const db = useFirestore();
-  const { data: vendors, loading } = useCollection<any>(db && user ? collection(db, 'vendors') : null);
+  const vendorsQuery = useMemo(
+    () => (db && user ? query(collection(db, 'vendors'), limit(250)) : null),
+    [db, user]
+  );
+  const { data: vendors, loading } = useCollection<any>(vendorsQuery);
   const { toast } = useToast();
 
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
@@ -68,7 +72,11 @@ export default function VendorControlPage() {
   
   const openEditModal = (vendor: any) => {
     setEditingVendor(vendor);
-    setEditedFields({ name: vendor.name, mobile: vendor.mobile, category: vendor.category });
+    setEditedFields({
+      name: vendor.name || vendor.shopName || '',
+      mobile: vendor.mobile || vendor.phone || '',
+      category: vendor.category || '',
+    });
     setIsEditModalOpen(true);
   };
 
@@ -105,9 +113,9 @@ export default function VendorControlPage() {
           <CardDescription className="text-xs font-bold uppercase tracking-widest text-slate-500 mt-1">Audit complete vendor applications, address, location and verification status.</CardDescription>
         </CardHeader>
         <CardContent className="p-0 overflow-x-auto">
-          {loading ? (
+          {authLoading || loading ? (
              <div className="py-32 text-center"><Loader2 className="h-10 w-10 animate-spin mx-auto text-blue-600" /></div>
-          ) : vendors?.length === 0 ? (
+          ) : !vendors || vendors.length === 0 ? (
             <p className="text-slate-400 font-black uppercase text-xs tracking-widest text-center py-20">No vendors found in current network.</p>
           ) : (
             <Table>
@@ -121,12 +129,12 @@ export default function VendorControlPage() {
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {vendors.map((vendor: any) => (
+                  {(vendors ?? []).map((vendor: any) => (
                     <TableRow key={vendor.id} className="hover:bg-slate-50/50 border-slate-100 group transition-colors">
                       <TableCell className="px-6 sm:px-10 py-6">
                         <div className="font-black text-slate-900 text-sm uppercase">{vendor.shopName || vendor.name}</div>
                         <div className="text-[10px] font-bold text-slate-500 mt-0.5">Owner: {vendor.ownerName || vendor.name || 'N/A'}</div>
-                        <div className="text-[9px] font-bold text-slate-400 uppercase tracking-widest mt-0.5">ID: {vendor.id.slice(0,8)}</div>
+                        <div className="text-[9px] font-bold text-slate-400 uppercase tracking-widest mt-0.5">ID: {String(vendor.id || '').slice(0, 8)}</div>
                       </TableCell>
                       <TableCell><Badge variant="secondary" className="bg-sky-50 text-sky-700 border-none uppercase text-[9px] font-black">{vendor.category || 'General'}</Badge></TableCell>
                       <TableCell className="text-xs font-bold text-slate-700">

@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { primaryAuth, getSecondaryAdmin } from '@/lib/firebase-admin';
+import { primaryAuth, secondaryFirestore } from '@/lib/firebase-admin';
 
 /**
  * Authenticated pull endpoint for fetching matching vendors from a configured
@@ -47,7 +47,7 @@ export async function POST(request: Request) {
       });
     }
 
-    const secondaryDb = getSecondaryAdmin().firestore();
+    const secondaryDb = secondaryFirestore();
     const collectionsToCheck = ['vendors', 'shops', 'users'];
     const refFields = ['referralId', 'referredBy', 'referredByCode', 'referredByWorkerId', 'vendorId', 'agentId'];
     const codeList = Array.from(lookupSet).slice(0, 10);

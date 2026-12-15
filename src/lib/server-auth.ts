@@ -1,5 +1,5 @@
 import type { NextRequest } from 'next/server';
-import { primaryAuth } from '@/lib/firebase-admin';
+import { primaryAuth } from '@/lib/firebase-admin-auth';
 import { isAdminRole, resolveAuthoritativeRole, type PlatformRole } from '@/lib/rbac';
 
 export interface VerifiedAuthResult {
@@ -43,7 +43,11 @@ export async function verifyServerRequestAuth(
         decoded.role === 'admin' ||
         decoded.role === 'super_admin'
     );
-    const role = resolveAuthoritativeRole({ email, hasAdminClaim });
+    const role = resolveAuthoritativeRole({
+      email,
+      emailVerified: decoded.email_verified === true,
+      hasAdminClaim,
+    });
     const adminAllowed = isAdminRole(role);
 
     if (options?.requireAdmin && !adminAllowed) {

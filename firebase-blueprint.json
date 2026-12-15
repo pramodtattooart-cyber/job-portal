@@ -281,6 +281,127 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "name", "enabled"]
+    },
+    "Worker": {
+      "title": "Worker Referral Profile & Live Counters",
+      "description": "Worker document storing referral_id and atomic aggregate counters updated by the Dukaango referral tracking webhook.",
+      "type": "object",
+      "properties": {
+        "workerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "referral_id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "candidateId": { "type": "string", "maxLength": 64 },
+        "name": { "type": "string", "maxLength": 160 },
+        "total_joined": { "type": "number" },
+        "total_verified": { "type": "number" },
+        "lastVendorId": { "type": "string", "maxLength": 128 },
+        "syncSignature": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workerId", "uid", "referral_id", "total_joined", "total_verified"]
+    },
+    "ReferredVendor": {
+      "title": "Webhook-Tracked Referred Vendor",
+      "description": "Vendor synced from Dukaango under workers/{workerId}/referred_vendors/{vendor_id}.",
+      "type": "object",
+      "properties": {
+        "vendor_id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "referral_id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "vendor_name": { "type": "string", "maxLength": 160 },
+        "business_name": { "type": "string", "maxLength": 200 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["joined", "verified"] },
+        "timestamp": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "joinedAt": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "verifiedAt": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "syncSignature": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["vendor_id", "workerId", "referral_id", "vendor_name", "business_name", "phone", "status", "timestamp"]
+    },
+    "ReferralCommissionConfig": {
+      "title": "Admin Referral & Commission Configuration",
+      "description": "Admin-controlled settings for the Referral ID & Commission System (enable/disable, ₹200 default commission, min withdrawal, eligibility conditions).",
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "commissionAmount": { "type": "number" },
+        "minWithdrawalAmount": { "type": "number" },
+        "requireRegistration": { "type": "boolean" },
+        "requireProfileVerified": { "type": "boolean" },
+        "requirePaymentApproved": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 160 }
+      },
+      "required": ["enabled", "commissionAmount", "minWithdrawalAmount"]
+    },
+    "CandidateReferral": {
+      "title": "Candidate-to-Candidate Referral Relationship",
+      "description": "Immutable relationship linking a newly registered candidate (doc ID = referredUid) to their referring user.",
+      "type": "object",
+      "properties": {
+        "referredUid": { "type": "string", "maxLength": 128 },
+        "referredName": { "type": "string", "maxLength": 160 },
+        "referredEmail": { "type": "string", "maxLength": 160 },
+        "referredPhone": { "type": "string", "maxLength": 32 },
+        "referrerUid": { "type": "string", "maxLength": 128 },
+        "referrerCode": { "type": "string", "maxLength": 64 },
+        "referrerName": { "type": "string", "maxLength": 160 },
+        "registrationCompleted": { "type": "boolean" },
+        "profileVerified": { "type": "boolean" },
+        "paymentApproved": { "type": "boolean" },
+        "eligibilityStatus": { "type": "string", "enum": ["Pending", "Eligible", "Disqualified"] },
+        "commissionAmount": { "type": "number" },
+        "commissionStatus": { "type": "string", "enum": ["Pending", "Eligible", "Approved", "Held", "Rejected", "Paid"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["referredUid", "referrerUid", "referrerCode", "eligibilityStatus", "commissionStatus"]
+    },
+    "ReferralCommission": {
+      "title": "Referral Commission Transaction",
+      "description": "Single-credit commission record (doc ID = referredUid) preventing duplicate commission payouts.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "referredUid": { "type": "string", "maxLength": 128 },
+        "referredName": { "type": "string", "maxLength": 160 },
+        "referrerUid": { "type": "string", "maxLength": 128 },
+        "referrerCode": { "type": "string", "maxLength": 64 },
+        "referrerName": { "type": "string", "maxLength": 160 },
+        "amount": { "type": "number" },
+        "eligibilityStatus": { "type": "string", "enum": ["Pending", "Eligible", "Disqualified"] },
+        "status": { "type": "string", "enum": ["Pending", "Eligible", "Approved", "Held", "Rejected", "Paid"] },
+        "registrationCompleted": { "type": "boolean" },
+        "profileVerified": { "type": "boolean" },
+        "paymentApproved": { "type": "boolean" },
+        "creditedToWallet": { "type": "boolean" },
+        "adminNote": { "type": "string", "maxLength": 500 },
+        "approvedAt": { "type": "string", "format": "date-time" },
+        "approvedBy": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["referredUid", "referrerUid", "referrerCode", "amount", "status", "creditedToWallet"]
+    },
+    "CommissionHistory": {
+      "title": "Commission & Admin Approval History",
+      "description": "Immutable audit log for referral registration, eligibility checks, admin approval/hold/reject, and withdrawal payouts.",
+      "type": "object",
+      "properties": {
+        "commissionId": { "type": "string", "maxLength": 128 },
+        "referredUid": { "type": "string", "maxLength": 128 },
+        "referrerUid": { "type": "string", "maxLength": 128 },
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "actorEmail": { "type": "string", "maxLength": 160 },
+        "eventType": { "type": "string", "maxLength": 64 },
+        "amount": { "type": "number" },
+        "status": { "type": "string", "maxLength": 40 },
+        "note": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["eventType", "status", "createdAt"]
     }
   },
   "auth": {
@@ -290,11 +411,16 @@
     "/jobs/{jobId}": { "schema": "#/backend/entities/Job", "description": "Global job postings." },
     "/applications/{appId}": { "schema": "#/backend/entities/Application", "description": "Candidate applications." },
     "/candidates/{uid}": { "schema": "#/backend/entities/Candidate", "description": "Active worker/agent profiles." },
+    "/workers/{workerId}": { "schema": "#/backend/entities/Worker", "description": "Worker referral tracking records and live aggregate counters (total_joined, total_verified)." },
+    "/workers/{workerId}/referred_vendors/{vendorId}": { "schema": "#/backend/entities/ReferredVendor", "description": "Individual referred vendor records synced from external platform webhooks." },
+    "/candidate_referrals/{referredUid}": { "schema": "#/backend/entities/CandidateReferral", "description": "One-to-one referral relationships for candidate signups." },
+    "/referral_commissions/{referredUid}": { "schema": "#/backend/entities/ReferralCommission", "description": "Deduplicated referral commission ledger entries." },
+    "/commission_history/{historyId}": { "schema": "#/backend/entities/CommissionHistory", "description": "Audit log of commission approvals, holds, rejections, and payouts." },
     "/training_courses/{courseId}": { "schema": "#/backend/entities/TrainingCourse", "description": "Admin training videos with role assignments." },
     "/training_progress/{uid}": { "schema": "#/backend/entities/TrainingProgress", "description": "Persistent per-user training completion summary." },
     "/training_progress/{uid}/videos/{videoId}": { "schema": "#/backend/entities/TrainingVideoProgress", "description": "Per-video resume timestamp and watch count." },
     "/transactions/{txnId}": { "schema": "#/backend/entities/Transaction", "description": "Financial wallet ledger." },
-    "/site_settings/{docId}": { "schema": "#/backend/entities/SiteSupportSettings", "description": "Admin-configurable live contact support, policies (Terms/Privacy/Returns/FAQ), payment rules, and platform switches." },
+    "/site_settings/{docId}": { "schema": "#/backend/entities/SiteSupportSettings", "description": "Admin-configurable live contact support, policies, referral commission rules, sequence counter, and payment config." },
     "/help_requests/{ticketId}": { "schema": "#/backend/entities/HelpRequest", "description": "Real-time user/agent help center support tickets and admin replies." },
     "/payment_gateways/{gatewayId}": { "schema": "#/backend/entities/PaymentGateway", "description": "Live public payment gateway checkout configs (API secrets stored strictly in system_config/gateway_secrets)." },
     "/refer_id_sync_logs/{logId}": { "schema": "#/backend/entities/ReferIdSyncLog", "description": "Agent Refer ID sync history and status." },

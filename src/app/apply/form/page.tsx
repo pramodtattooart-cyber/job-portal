@@ -54,6 +54,13 @@ import { useToast } from '@/hooks/use-toast';
 import { errorEmitter } from '@/firebase/error-emitter';
 import { FirestorePermissionError } from '@/firebase/errors';
 import type { Job } from '@/lib/types';
+import { ProfessionalGatewayCheckout } from '@/components/ProfessionalGatewayCheckout';
+import {
+  clearStoredPendingReferralCode,
+  evaluateAndSyncReferralEligibility,
+  getStoredPendingReferralCode,
+  registerCandidateReferralRelationship,
+} from '@/lib/referral-system';
 
 const ACTIVE_APPLY_STORAGE_KEY = 'jobconnect-active-application';
 const AUTO_APPROVAL_DELAY_MS = 30 * 60 * 1000; // 30 minutes automatic approval
@@ -154,6 +161,9 @@ function ApplyFormContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const jobId = searchParams.get('jobId') || 'general';
+  useEffect(() => {
+    getStoredPendingReferralCode();
+  }, []);
 
   const db = useFirestore();
   const storage = useStorage();
@@ -598,13 +608,14 @@ function ApplyFormContent() {
       .filter(Boolean)
       .join(', ');
 
+    const effectiveReferralId = liveCandidate?.referralId || referralId;
     const applicationPayload = {
       id: generatedAppId,
       jobId,
       jobTitle: selectedJob?.title || 'Field Partner Position',
       candidateUid: targetCandidateUid,
       candidateId: generatedWorkerId,
-      referralId,
+      referralId: effectiveReferralId,
       status: 'Pending',
       personalInfo: {
         ...values,
@@ -647,7 +658,7 @@ function ApplyFormContent() {
     const candidatePayload = {
       uid: targetCandidateUid,
       candidateId: generatedWorkerId,
-      referralId,
+      ...(liveCandidate?.referralId ? {} : { referralId: effectiveReferralId }),
       jobId,
       jobTitle: selectedJob?.title || 'Field Partner Position',
       applicationId: generatedAppId,
@@ -706,6 +717,25 @@ function ApplyFormContent() {
       if (db) {
         await setDoc(doc(db, 'applications', generatedAppId), applicationPayload);
         await setDoc(doc(db, 'candidates', targetCandidateUid), candidatePayload, { merge: true });
+        if (authUser && authUser.uid === targetCandidateUid) {
+          const pendingRef = getStoredPendingReferralCode();
+          if (pendingRef && !liveCandidate?.referredByUid) {
+            await registerCandidateReferralRelationship(db, {
+              referredUid: targetCandidateUid,
+              referredName: cleanName,
+              referredEmail: (values.email || authUser.email || '').trim(),
+              referredPhone: (values.phone || '').trim(),
+              referralCode: pendingRef,
+              registrationCompleted: true,
+              profileVerified: false,
+              paymentApproved: false,
+            }).catch(() => {});
+            clearStoredPendingReferralCode();
+          }
+          await evaluateAndSyncReferralEligibility(db, targetCandidateUid, {
+            registrationCompleted: true,
+          });
+        }
       }
 
       const submittedTimestamp = Date.now();
@@ -830,21 +860,19 @@ function ApplyFormContent() {
     }
   };
 
-  const handlePayTrainingFee = async () => {
-    const gwLabel = selectedLiveGateway?.name || paymentMethod || 'UPI';
+  const handlePayTrainingFee = async (overrideRef?: string, gatewayLabelOverride?: string) => {
+    const gwLabel = gatewayLabelOverride || selectedLiveGateway?.name || paymentMethod || 'UPI';
+    const isUpiGw = String(selectedLiveGateway?.id || paymentMethod || '').toLowerCase().includes('upi');
     const hasLiveUpiOrLink = Boolean(
-      selectedLiveGateway?.upiId ||
-        selectedLiveGateway?.qrUrl ||
-        selectedLiveGateway?.checkoutUrl ||
-        livePaymentConfig?.upiId ||
-        livePaymentConfig?.upiQrUrl
+      (isUpiGw && (selectedLiveGateway?.upiId || selectedLiveGateway?.qrUrl || livePaymentConfig?.upiId || livePaymentConfig?.upiQrUrl)) ||
+        selectedLiveGateway?.checkoutUrl
     );
-    const cleanUtr = paymentUtr.trim();
+    const cleanUtr = (overrideRef ?? paymentUtr).trim();
 
     if (hasLiveUpiOrLink && !cleanUtr) {
       toast({
         title: 'UTR / Payment Reference डालें',
-        description: 'कृपया पेमेंट करने के बाद अपना UTR या Transaction Reference ID दर्ज करें।',
+        description: 'कृपया पेमेंट करने के बाद अपना UTR, Payment ID या Transaction Reference नंबर दर्ज करें।',
         variant: 'destructive',
       });
       return;
@@ -883,6 +911,10 @@ function ApplyFormContent() {
           jobId,
           status: 'Success',
           createdAt: nowIso,
+        });
+
+        await evaluateAndSyncReferralEligibility(db, authUser.uid, {
+          paymentApproved: true,
         });
       }
 
@@ -949,7 +981,7 @@ function ApplyFormContent() {
             uid: finalUid,
             jobId,
             candidateId: workerId,
-            referralId,
+            ...(liveCandidate?.referralId ? {} : { referralId }),
             status: 'CandidateAccepted',
             applicationStatus: 'Verified',
             kycStatus: 'Verified',
@@ -964,6 +996,11 @@ function ApplyFormContent() {
           },
           { merge: true }
         );
+        await evaluateAndSyncReferralEligibility(db, finalUid, {
+          registrationCompleted: true,
+          profileVerified: true,
+          paymentApproved: true,
+        });
       }
 
       if (typeof window !== 'undefined') {
@@ -1881,141 +1918,38 @@ function ApplyFormContent() {
                         <span>Admin Approved! अब ट्रेनिंग फीस पेमेंट पूरा करें</span>
                       </div>
 
-                      <div className="box-3d-sky rounded-[28px] p-8 text-center space-y-3">
-                        <Badge className="bg-sky-600 text-white font-black uppercase text-[10px] tracking-widest">
-                          LIVE TRAINING FEE PAYMENT
+                      <div className="box-3d-sky rounded-[28px] p-7 sm:p-8 text-center space-y-3">
+                        <Badge className="bg-gradient-to-r from-sky-600 to-indigo-600 text-white font-black uppercase text-[11px] tracking-widest px-4 py-1 rounded-full shadow-sm">
+                          OFFICIAL TRAINING FEE CHECKOUT
                         </Badge>
-                        <h3 className="text-5xl sm:text-6xl font-black text-slate-950">
+                        <h3 className="text-5xl sm:text-6xl font-black text-slate-950 tracking-tight">
                           ₹{trainingFeeAmount.toLocaleString()}
                         </h3>
-                        <p className="text-sm text-sky-900 font-bold">
-                          ट्रेनिंग फीस पेमेंट करते ही ट्रेनिंग मॉड्यूल तुरंत ओपन हो जाएंगे
+                        <p className="text-sm text-sky-950 font-extrabold max-w-xl mx-auto">
+                          Admin द्वारा सेट किए गए सुरक्षित पेमेंट गेटवे (Cashfree / Razorpay / UPI) से पेमेंट करते ही सभी ट्रेनिंग मॉड्यूल तुरंत अनलॉक हो जाएंगे
                         </p>
                       </div>
 
-                      {/* Live Admin-Enabled Payment Gateways */}
-                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-                        {activeLiveGateways.map((gw: any) => {
-                          const gwId = gw.id || gw.name;
-                          const isUpi = String(gwId).toLowerCase().includes('upi');
-                          return (
-                            <PayBtn
-                              key={gwId}
-                              icon={isUpi ? QrCode : CreditCard}
-                              label={gw.name || gwId}
-                              active={paymentMethod === gwId}
-                              onClick={() => setPaymentMethod(gwId)}
-                            />
-                          );
-                        })}
-                      </div>
-
-                      {/* Live UPI QR / Payment Link / UTR Confirmation Box */}
-                      {(() => {
-                        const liveUpi = selectedLiveGateway?.upiId || selectedJob?.upiId || livePaymentConfig?.upiId || '';
-                        const liveQr = selectedLiveGateway?.qrUrl || livePaymentConfig?.upiQrUrl || '';
-                        const liveMerchant =
-                          selectedLiveGateway?.merchantId || livePaymentConfig?.upiMerchantName || 'JobConnect Pro AI';
-                        const liveLink = selectedLiveGateway?.checkoutUrl || '';
-                        const liveInstr =
-                          selectedLiveGateway?.instructions || livePaymentConfig?.paymentInstructions || '';
-
-                        return (
-                          <div className="p-6 rounded-[24px] bg-gradient-to-br from-emerald-50 via-white to-sky-50 border-2 border-emerald-200 space-y-4">
-                            {(liveUpi || liveQr) && (
-                              <div className="flex flex-col sm:flex-row items-center gap-5">
-                                {liveQr && (
-                                  <img
-                                    src={liveQr}
-                                    alt="Official Payment QR"
-                                    referrerPolicy="no-referrer"
-                                    className="h-36 w-36 rounded-2xl object-contain bg-white p-2 border-2 border-emerald-200 shadow-sm shrink-0"
-                                  />
-                                )}
-                                <div className="space-y-2.5 flex-1 w-full">
-                                  <p className="text-xs font-black uppercase text-emerald-800">
-                                    Official Live UPI ({liveMerchant})
-                                  </p>
-                                  {liveUpi && (
-                                    <div className="flex items-center justify-between gap-2 p-3 rounded-xl bg-white border-2 border-emerald-200">
-                                      <span className="font-mono font-black text-sm text-slate-950 truncate">
-                                        {liveUpi}
-                                      </span>
-                                      <button
-                                        type="button"
-                                        onClick={async () => {
-                                          try {
-                                            await navigator.clipboard.writeText(liveUpi);
-                                            setCopiedUpiId(true);
-                                            setTimeout(() => setCopiedUpiId(false), 2000);
-                                            toast({ title: 'UPI ID Copied!', description: liveUpi });
-                                          } catch {
-                                            toast({ title: 'UPI ID', description: liveUpi });
-                                          }
-                                        }}
-                                        className="px-3 py-1.5 rounded-lg bg-emerald-100 text-emerald-900 font-black text-xs flex items-center gap-1 cursor-pointer"
-                                      >
-                                        {copiedUpiId ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                                        <span>{copiedUpiId ? 'Copied' : 'Copy'}</span>
-                                      </button>
-                                    </div>
-                                  )}
-                                  {liveUpi && (
-                                    <a
-                                      href={`upi://pay?pa=${encodeURIComponent(liveUpi)}&pn=${encodeURIComponent(liveMerchant)}&am=${trainingFeeAmount}&cu=INR&tn=${encodeURIComponent('Training Fee')}`}
-                                      className="btn-3d-primary inline-flex items-center justify-center w-full py-2.5 px-4 rounded-xl text-white font-black text-xs uppercase"
-                                    >
-                                      Pay ₹{trainingFeeAmount.toLocaleString()} via UPI App
-                                    </a>
-                                  )}
-                                </div>
-                              </div>
-                            )}
-
-                            {liveLink && (
-                              <a
-                                href={liveLink}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="btn-3d-primary inline-flex items-center justify-center w-full py-3 px-4 rounded-xl text-white font-black text-xs uppercase"
-                              >
-                                Pay via {selectedLiveGateway?.name || 'Gateway'} Live Link →
-                              </a>
-                            )}
-
-                            {liveInstr && (
-                              <p className="text-xs font-bold text-slate-700 bg-white/80 p-3 rounded-xl border border-slate-200">
-                                {liveInstr}
-                              </p>
-                            )}
-
-                            <div className="space-y-1.5">
-                              <Label className="text-xs font-black uppercase text-slate-800">
-                                UTR / Transaction Reference ID {(liveUpi || liveQr || liveLink) ? '*' : '(Optional)'}
-                              </Label>
-                              <Input
-                                value={paymentUtr}
-                                onChange={(e) => setPaymentUtr(e.target.value)}
-                                placeholder="पेमेंट के बाद 12-अंकों का UTR / Ref Number लिखें"
-                                className="h-12 rounded-xl border-2 border-emerald-300 bg-white font-mono font-black text-slate-950"
-                              />
-                            </div>
-                          </div>
-                        );
-                      })()}
-
-                      <button
-                        type="button"
-                        onClick={handlePayTrainingFee}
-                        disabled={isSubmitting}
-                        className="btn-3d-emerald w-full py-4 px-6 rounded-2xl text-white text-sm font-black uppercase tracking-wider cursor-pointer"
-                      >
-                        {isSubmitting ? (
-                          <Loader2 className="animate-spin h-5 w-5 mx-auto" />
-                        ) : (
-                          `ट्रेनिंग फीस कन्फर्म करें (₹${trainingFeeAmount.toLocaleString()}) & ट्रेनिंग खोलें`
-                        )}
-                      </button>
+                      <ProfessionalGatewayCheckout
+                        amount={trainingFeeAmount}
+                        title={`Training Fee • ${selectedJob?.title || 'Job Onboarding'}`}
+                        gateways={activeLiveGateways}
+                        selectedGatewayId={paymentMethod}
+                        onSelectGateway={(id) => setPaymentMethod(id)}
+                        fallbackUpiId={selectedJob?.upiId || livePaymentConfig?.upiId || ''}
+                        fallbackQrUrl={livePaymentConfig?.upiQrUrl || ''}
+                        fallbackMerchantName={livePaymentConfig?.upiMerchantName || 'JobConnect Pro AI'}
+                        fallbackInstructions={livePaymentConfig?.paymentInstructions || ''}
+                        utrValue={paymentUtr}
+                        onUtrChange={setPaymentUtr}
+                        onConfirmPayment={handlePayTrainingFee}
+                        isSubmitting={isSubmitting}
+                        customerName={form.getValues('fullName') || authUser?.displayName || ''}
+                        customerEmail={form.getValues('email') || authUser?.email || ''}
+                        customerPhone={form.getValues('phone') || ''}
+                        getAuthToken={async () => (authUser ? authUser.getIdToken() : null)}
+                        onToast={toast}
+                      />
                     </div>
                   )}
                 </div>

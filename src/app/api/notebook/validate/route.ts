@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { primaryAuth } from '@/lib/firebase-admin';
+import { primaryAuth } from '@/lib/firebase-admin-auth';
 
 const CLIENT_STATUSES = [
   'NEW',

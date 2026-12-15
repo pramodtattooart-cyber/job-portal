@@ -3,6 +3,7 @@
 import { useMemo, useState } from 'react';
 import { useFirestore, useCollection, useUser } from '@/firebase';
 import { collection, doc, updateDoc, setDoc } from 'firebase/firestore';
+import { evaluateAndSyncReferralEligibility } from '@/lib/referral-system';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Badge } from '@/components/ui/badge';
@@ -102,6 +103,12 @@ export default function JobApplicationsPage() {
           },
           { merge: true }
         );
+        await evaluateAndSyncReferralEligibility(
+          db,
+          targetUid,
+          { profileVerified: true },
+          { uid: user?.uid, email: user?.email || '' }
+        );
         toast({
           title: 'Documents Approved!',
           description: 'Candidate ka ट्रेनिंग फीस पेमेंट (Training Fee Payment) ab unlock ho gaya hai.',
@@ -115,6 +122,12 @@ export default function JobApplicationsPage() {
             updatedAt: nowIso,
           },
           { merge: true }
+        );
+        await evaluateAndSyncReferralEligibility(
+          db,
+          targetUid,
+          { profileVerified: false },
+          { uid: user?.uid, email: user?.email || '' }
         );
         toast({
           title: 'Application Rejected',

@@ -27,6 +27,7 @@ import {
 import type { Job } from '@/lib/types';
 import Image from 'next/image';
 import Link from 'next/link';
+import { getStoredPendingReferralCode } from '@/lib/referral-system';
 
 const CARD_THEMES = [
   'box-3d-sky',
@@ -40,6 +41,10 @@ function JobDetailsContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const jobId = searchParams.get('jobId');
+  const refParam = searchParams.get('ref');
+  if (typeof window !== 'undefined' && refParam) {
+    getStoredPendingReferralCode();
+  }
   const db = useFirestore();
   const [searchTerm, setSearchTerm] = useState('');
 

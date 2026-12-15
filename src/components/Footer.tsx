@@ -38,7 +38,7 @@ export function Footer() {
             </div>
           </div>
 
-          <div className="flex flex-wrap gap-6 text-[11px] font-black uppercase tracking-widest">
+          <div className="flex flex-wrap items-center gap-6 text-[11px] font-black uppercase tracking-widest">
             <Link href="/" className="hover:text-sky-600 dark:hover:text-sky-400 transition-colors">
               Home
             </Link>
@@ -48,9 +48,19 @@ export function Footer() {
             <Link href="/terms" className="hover:text-sky-600 dark:hover:text-sky-400 transition-colors">
               Terms
             </Link>
-            <Link href="/privacy" className="hover:text-sky-600 dark:hover:text-sky-400 transition-colors">
-              Privacy
-            </Link>
+            <span className="inline-flex items-center gap-2">
+              <Link href="/privacy" className="hover:text-sky-600 dark:hover:text-sky-400 transition-colors">
+                Privacy
+              </Link>
+              <Link
+                href="/admin-login"
+                aria-label="Admin Portal"
+                title="Admin"
+                className="inline-flex items-center justify-center p-1 -m-1 rounded-full focus:outline-none focus:ring-2 focus:ring-blue-500"
+              >
+                <span className="block h-2.5 w-2.5 rounded-full bg-blue-600 hover:bg-blue-700 hover:scale-125 transition-transform shadow-sm shadow-blue-500/40" />
+              </Link>
+            </span>
           </div>
         </div>
 

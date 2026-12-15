@@ -33,7 +33,7 @@ const AUDIT_LOG_KEY = 'jobconnect-settings-audit-log';
 const SETTINGS_UNLOCKED_KEY = 'dukaango-settings-unlocked';
 
 export default function AdminSettingsPage() {
-  const { currentUser, updateCurrentUser, loading: authLoading } = useVendorAuth();
+  const { currentUser, updateCurrentUser, setAdminPassword, loading: authLoading } = useVendorAuth();
   const db = useFirestore();
   const { toast } = useToast();
   const router = useRouter();
@@ -42,6 +42,10 @@ export default function AdminSettingsPage() {
   const [passwordAttempt, setPasswordAttempt] = useState('');
   const [isClient, setIsClient] = useState(false);
   const [savingSupport, setSavingSupport] = useState(false);
+  const [newAdminPassword, setNewAdminPassword] = useState('');
+  const [confirmAdminPassword, setConfirmAdminPassword] = useState('');
+  const [savingAdminPassword, setSavingAdminPassword] = useState(false);
+  const [adminPasswordFeedback, setAdminPasswordFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   const supportDocRef = useMemo(
     () => (db ? doc(db, 'site_settings', 'contact_support') : null),
@@ -262,6 +266,27 @@ export default function AdminSettingsPage() {
     } else {
         toast({ title: "Incorrect Password", variant: "destructive" });
         setPasswordAttempt('');
+    }
+  };
+
+  const handleSaveAdminLoginPassword = async (e: FormEvent) => {
+    e.preventDefault();
+    setAdminPasswordFeedback(null);
+    if (newAdminPassword.length < 8) {
+      setAdminPasswordFeedback({ ok: false, text: 'पासवर्ड कम से कम 8 अक्षरों का होना चाहिए।' });
+      return;
+    }
+    if (newAdminPassword !== confirmAdminPassword) {
+      setAdminPasswordFeedback({ ok: false, text: 'दोनों पासवर्ड मेल नहीं खा रहे हैं।' });
+      return;
+    }
+    setSavingAdminPassword(true);
+    const res = await setAdminPassword(newAdminPassword);
+    setSavingAdminPassword(false);
+    setAdminPasswordFeedback({ ok: res.ok, text: res.message });
+    if (res.ok) {
+      setNewAdminPassword('');
+      setConfirmAdminPassword('');
     }
   };
 
@@ -536,7 +561,92 @@ export default function AdminSettingsPage() {
 
          <TabsContent value="security" className="mt-10 animate-in slide-in-from-bottom-4 duration-500">
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-10">
-               <div className="lg:col-span-8">
+               <div className="lg:col-span-8 space-y-8">
+                  <Card className="border-2 border-indigo-200 shadow-sm rounded-[40px] bg-white overflow-hidden">
+                     <CardHeader className="p-8 border-b-2 border-indigo-100 bg-gradient-to-r from-indigo-50 via-blue-50 to-sky-50 text-slate-900">
+                        <div className="flex items-center gap-4">
+                           <div className="bg-indigo-600 p-3 rounded-2xl border-2 border-white shadow-md">
+                              <ShieldCheck className="h-6 w-6 text-white" />
+                           </div>
+                           <div>
+                              <CardTitle className="text-xl sm:text-2xl font-black uppercase tracking-tight text-slate-900">
+                                 Owner Admin Login ID &amp; Password
+                              </CardTitle>
+                              <CardDescription className="text-xs font-bold text-slate-600">
+                                 Locked exclusively to your verified owner email ({currentUser?.email})
+                              </CardDescription>
+                           </div>
+                        </div>
+                     </CardHeader>
+                     <CardContent className="p-8">
+                        <form onSubmit={handleSaveAdminLoginPassword} className="space-y-5">
+                           <div className="space-y-2">
+                              <Label className="text-[10px] font-black uppercase tracking-wider text-slate-500">
+                                 Locked Admin Login ID
+                              </Label>
+                              <Input
+                                 value={currentUser?.email || ''}
+                                 readOnly
+                                 className="h-12 rounded-xl bg-slate-100 border-slate-200 font-black text-slate-800"
+                              />
+                           </div>
+                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                              <div className="space-y-2">
+                                 <Label className="text-[10px] font-black uppercase tracking-wider text-slate-500">
+                                    New Admin Password (Min 8 chars)
+                                 </Label>
+                                 <Input
+                                    type="password"
+                                    value={newAdminPassword}
+                                    onChange={(e) => setNewAdminPassword(e.target.value)}
+                                    placeholder="Enter strong password"
+                                    className="h-12 rounded-xl bg-slate-50 border-slate-200 font-bold"
+                                    required
+                                 />
+                              </div>
+                              <div className="space-y-2">
+                                 <Label className="text-[10px] font-black uppercase tracking-wider text-slate-500">
+                                    Confirm New Password
+                                 </Label>
+                                 <Input
+                                    type="password"
+                                    value={confirmAdminPassword}
+                                    onChange={(e) => setConfirmAdminPassword(e.target.value)}
+                                    placeholder="Re-enter password"
+                                    className="h-12 rounded-xl bg-slate-50 border-slate-200 font-bold"
+                                    required
+                                 />
+                              </div>
+                           </div>
+                           {adminPasswordFeedback && (
+                              <p
+                                 className={cn(
+                                    'text-xs font-black',
+                                    adminPasswordFeedback.ok ? 'text-emerald-700' : 'text-rose-600'
+                                 )}
+                              >
+                                 {adminPasswordFeedback.text}
+                              </p>
+                           )}
+                           <Button
+                              type="submit"
+                              disabled={savingAdminPassword}
+                              className="h-12 px-6 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-black uppercase text-xs tracking-wider shadow-md"
+                           >
+                              {savingAdminPassword ? (
+                                 <>
+                                    <Loader2 className="w-4 h-4 mr-2 animate-spin" /> Updating Password...
+                                 </>
+                              ) : (
+                                 <>
+                                    <Lock className="w-4 h-4 mr-2" /> Save / Update Admin Password
+                                 </>
+                              )}
+                           </Button>
+                        </form>
+                     </CardContent>
+                  </Card>
+
                   <Card className="border-none shadow-sm rounded-[48px] bg-white overflow-hidden">
                      <CardHeader className="p-10 border-b-2 border-sky-200 bg-gradient-to-r from-sky-100 via-blue-50 to-indigo-100 text-slate-900">
                         <div className="flex items-center gap-4">
@@ -571,7 +681,7 @@ export default function AdminSettingsPage() {
                      <div className="relative z-10 space-y-6">
                         <div className="bg-white/10 w-fit p-5 rounded-3xl backdrop-blur-md border border-white/20"><ShieldCheck className="h-10 w-10 text-white" /></div>
                         <h3 className="text-4xl font-black uppercase tracking-tighter leading-none">Security <br/> Master ID.</h3>
-                        <p className="text-indigo-100/70 text-lg font-medium leading-relaxed uppercase tracking-tighter">Enterprise-grade AES encryption enabled for all financial nodes.</p>
+                        <p className="text-indigo-100/70 text-lg font-medium leading-relaxed uppercase tracking-tighter">Verified single-owner Firebase Auth protection enforced across every route and Firestore rule.</p>
                      </div>
                      <div className="absolute -right-16 -bottom-16 h-80 w-80 opacity-5 rotate-12 transition-transform group-hover:scale-110 duration-1000 text-white">
                         <Diamond className="h-full w-full" />

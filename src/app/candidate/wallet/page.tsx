@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useMemo } from 'react';
 import { useFirestore, useUser, useDoc, useCollection } from '@/firebase';
-import { collection, doc, addDoc, query, where, limit } from 'firebase/firestore';
+import { collection, doc, query, where, limit } from 'firebase/firestore';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -26,13 +26,15 @@ import {
   CalendarRange,
   Lock,
   Landmark,
+  ExternalLink,
 } from 'lucide-react';
 import { useToast } from '@/hooks/use-toast';
 import { format } from 'date-fns';
 import { cn } from '@/lib/utils';
+import { submitReferralWithdrawalRequest } from '@/lib/referral-system';
 
-const DEFAULT_FIRST_WITHDRAWAL_MIN = 20000;
-const DEFAULT_REGULAR_WITHDRAWAL_MIN = 500;
+const DEFAULT_FIRST_WITHDRAWAL_MIN = 200;
+const DEFAULT_REGULAR_WITHDRAWAL_MIN = 200;
 
 function getTimestampMs(val: any): number {
   if (!val) return 0;
@@ -50,6 +52,7 @@ interface LedgerItem {
   amount: number;
   status: string;
   isDebit: boolean;
+  proofUrl?: string;
 }
 
 export default function CandidateWalletPage() {
@@ -84,19 +87,39 @@ export default function CandidateWalletPage() {
   );
   const { data: rawTransactions } = useCollection<any>(transactionsQuery);
 
-  // Live Admin Payment Rules (site_settings/payment_config)
+  const referralCommissionsQuery = useMemo(
+    () =>
+      db && user
+        ? query(collection(db, 'referral_commissions'), where('referrerUid', '==', user.uid), limit(200))
+        : null,
+    [db, user]
+  );
+  const { data: rawReferralCommissions } = useCollection<any>(referralCommissionsQuery);
+
+  // Live Admin Payment & Referral Rules
   const paymentConfigRef = useMemo(() => (db ? doc(db, 'site_settings', 'payment_config') : null), [db]);
   const { data: paymentConfig } = useDoc<any>(paymentConfigRef);
 
+  const referralConfigRef = useMemo(
+    () => (db ? doc(db, 'site_settings', 'referral_commission_config') : null),
+    [db]
+  );
+  const { data: referralConfig } = useDoc<any>(referralConfigRef);
+
   const firstWithdrawMin = useMemo(() => {
-    const val = Number(paymentConfig?.firstWithdrawalMin);
-    return Number.isFinite(val) && val >= 0 ? val : DEFAULT_FIRST_WITHDRAWAL_MIN;
-  }, [paymentConfig]);
+    const refMin = Number(referralConfig?.minWithdrawalAmount);
+    if (Number.isFinite(refMin) && refMin >= 0) return refMin;
+    const val = Number(paymentConfig?.minWithdrawalAmount);
+    if (Number.isFinite(val) && val > 0) return val;
+    return DEFAULT_FIRST_WITHDRAWAL_MIN;
+  }, [referralConfig, paymentConfig]);
 
   const regularWithdrawMin = useMemo(() => {
+    const refMin = Number(referralConfig?.minWithdrawalAmount);
+    if (Number.isFinite(refMin) && refMin >= 0) return refMin;
     const val = Number(paymentConfig?.minWithdrawalAmount);
     return Number.isFinite(val) && val > 0 ? val : DEFAULT_REGULAR_WITHDRAWAL_MIN;
-  }, [paymentConfig]);
+  }, [referralConfig, paymentConfig]);
 
   const [withdrawAmount, setWithdrawAmount] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -187,6 +210,23 @@ export default function CandidateWalletPage() {
       }
     });
 
+    (rawReferralCommissions || []).forEach((c: any) => {
+      const amt = Number(c.amount || 0);
+      const isSuccess = ['Approved', 'Paid'].includes(String(c.status || ''));
+      if (isSuccess && amt > 0) {
+        const ts = getTimestampMs(c.approvedAt || c.updatedAt || c.createdAt) || Date.now();
+        incomeEntries.push({
+          id: `refcomm_${c.id}`,
+          label: `Referral Commission • ${c.referredName || 'Candidate'}`,
+          sublabel: c.referralIdUsed || c.status || 'Approved',
+          timestampMs: ts,
+          amount: amt,
+          status: 'Credited',
+          isDebit: false,
+        });
+      }
+    });
+
     (rawTransactions || []).forEach((t: any) => {
       const isCredit = ['credit', 'commission', 'bonus', 'earning', 'income'].includes(
         String(t.type || '').toLowerCase()
@@ -242,13 +282,14 @@ export default function CandidateWalletPage() {
       id: `payout_${p.id}`,
       label:
         p.status === 'Paid'
-          ? `Withdrawal Paid (${String(p.id).slice(0, 6).toUpperCase()})`
+          ? `Withdrawal Paid (${p.paymentTransactionId ? `Txn: ${p.paymentTransactionId}` : String(p.id).slice(0, 6).toUpperCase()})`
           : `Withdrawal Request (${p.method || 'Bank Transfer'})`,
       sublabel: p.accountDetails || 'Bank / UPI Payout',
       timestampMs: getTimestampMs(p.requestedAt || p.processedAt) || Date.now(),
       amount: Number(p.amount || 0),
       status: p.status || 'Requested',
       isDebit: true,
+      proofUrl: p.paymentProofUrl || '',
     }));
 
     const combined = [...payoutEntries, ...incomeEntries].sort((a, b) => b.timestampMs - a.timestampMs);
@@ -260,7 +301,7 @@ export default function CandidateWalletPage() {
       totalIncome: allSum,
       ledger: combined,
     };
-  }, [rawVendors, rawActivations, rawTransactions, profile, walletBalanceRaw, withdrawnTotal, payouts]);
+  }, [rawVendors, rawActivations, rawReferralCommissions, rawTransactions, profile, walletBalanceRaw, withdrawnTotal, payouts]);
 
   const handleRequestWithdrawal = async () => {
     if (!user || !db || !profile) return;
@@ -313,25 +354,28 @@ export default function CandidateWalletPage() {
     }
 
     setIsSubmitting(true);
-    const payoutData = {
-      candidateUid: user.uid,
-      candidateName: profile.name || user.displayName || 'Candidate',
-      amount: requestedAmt,
-      status: 'Requested',
-      requestedAt: new Date().toISOString(),
-      method: profile.accountNumber ? 'Bank Transfer' : profile.upiId ? 'UPI Transfer' : 'Bank Transfer',
-      accountDetails: profile.accountNumber
-        ? `${profile.bankName || 'Bank'} • ****${String(profile.accountNumber).slice(-4)}`
-        : profile.upiId || 'Bank Account Not Linked',
-      isFirstPayout: isFirstWithdrawal,
-    };
-
     try {
-      await addDoc(collection(db, 'payouts'), payoutData);
+      const res = await submitReferralWithdrawalRequest(db, {
+        candidateUid: user.uid,
+        candidateName: profile.name || user.displayName || 'Candidate',
+        referralId: profile.referralId || profile.candidateId || '',
+        amount: requestedAmt,
+        upiId: profile.upiId,
+        bankName: profile.bankName,
+        accountNumber: profile.accountNumber,
+      });
+      if (!res.ok) {
+        toast({
+          title: 'Withdrawal Blocked',
+          description: res.error || 'विड्रॉल रिक्वेस्ट नहीं भेजी जा सकी।',
+          variant: 'destructive',
+        });
+        return;
+      }
       setWithdrawAmount('');
       toast({
         title: 'विड्रॉल रिक्वेस्ट भेज दी गई!',
-        description: `₹${requestedAmt.toLocaleString()} प्रोसेसिंग में है। जल्द ही आपके बैंक अकाउंट में ट्रांसफर हो जाएगा।`,
+        description: `₹${requestedAmt.toLocaleString('en-IN')} प्रोसेसिंग में है। जल्द ही आपके बैंक अकाउंट में ट्रांसफर हो जाएगा।`,
       });
     } catch (err) {
       console.error('Wallet withdrawal request error:', err);
@@ -724,6 +768,7 @@ export default function CandidateWalletPage() {
                           amount={item.amount}
                           status={item.status}
                           isDebit={item.isDebit}
+                          proofUrl={item.proofUrl}
                         />
                       ))}
                     </TableBody>
@@ -738,7 +783,7 @@ export default function CandidateWalletPage() {
   );
 }
 
-function TransactionRow({ label, sublabel, date, amount, status, isDebit = false }: any) {
+function TransactionRow({ label, sublabel, date, amount, status, isDebit = false, proofUrl }: any) {
   const isCompleted = ['Paid', 'Completed', 'Approved', 'Credited', 'Success'].includes(status);
   const isProcessing = ['Requested', 'Processing', 'Pending'].includes(status);
 
@@ -760,6 +805,16 @@ function TransactionRow({ label, sublabel, date, amount, status, isDebit = false
               {date}
               {sublabel ? ` • ${sublabel}` : ''}
             </p>
+            {proofUrl && (
+              <a
+                href={proofUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 text-[11px] font-black text-indigo-700 hover:underline mt-0.5"
+              >
+                Payment Proof <ExternalLink className="h-3 w-3" />
+              </a>
+            )}
           </div>
         </div>
       </TableCell>

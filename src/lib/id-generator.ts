@@ -1,4 +1,5 @@
 import { doc, getDoc, setDoc, type Firestore } from 'firebase/firestore';
+import { allocateSequentialJcpReferralId } from '@/lib/referral-system';
 
 const SAFE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const SAFE_DIGITS = '23456789';
@@ -77,7 +78,7 @@ export function normalizeCustomReferId(raw: string): string {
 export function validateReferId(code: string): { valid: boolean; error?: string } {
   const normalized = normalizeCustomReferId(code);
   if (normalized.length < 4) {
-    return { valid: false, error: 'Refer ID कम से कम 4 अक्षरों का होना चाहिए (उदाहरण: DG-RAH-4829)।' };
+    return { valid: false, error: 'Refer ID कम से कम 4 अक्षरों का होना चाहिए (उदाहरण: JCP10001)।' };
   }
   if (!CUSTOM_REFER_ID_REGEX.test(normalized)) {
     return {
@@ -105,7 +106,8 @@ export interface ReserveReferIdResult {
 
 /**
  * Collision-safe Refer ID generator & customizer.
- * Checks Firestore `referral_codes/{code}` before reserving so two agents never share the same Refer ID.
+ * Allocates sequential JCP10001, JCP10002, ... IDs by default and checks Firestore `referral_codes/{code}`
+ * before reserving so two users never share the same Refer ID.
  */
 export async function reserveUniqueReferId(
   db: Firestore,
@@ -132,24 +134,25 @@ export async function reserveUniqueReferId(
     ) {
       return {
         ok: false,
-        error: `Refer ID "${normalized}" पहले से किसी दूसरे एजेंट के पास है। कृपया कोई और कोड डालें।`,
+        error: `Refer ID "${normalized}" पहले से किसी दूसरे यूज़र के पास है। कृपया कोई और कोड डालें।`,
       };
     }
     chosenCode = normalized;
   } else {
-    for (let attempt = 0; attempt < 8; attempt++) {
-      const candidate =
-        attempt < 5
-          ? buildCleanReferId(cleanName, email)
-          : `DG-${extractNameTag(cleanName, email)}-${pickRandom(SAFE_CHARS, 5)}`;
-      const snap = await getDoc(doc(db, 'referral_codes', candidate));
-      if (!snap.exists() || snap.data()?.candidateUid === uid) {
-        chosenCode = candidate;
-        break;
+    try {
+      chosenCode = await allocateSequentialJcpReferralId(db);
+    } catch {
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const candidate = `JCP${Math.floor(10001 + Math.random() * 89999)}`;
+        const snap = await getDoc(doc(db, 'referral_codes', candidate));
+        if (!snap.exists() || snap.data()?.candidateUid === uid) {
+          chosenCode = candidate;
+          break;
+        }
       }
-    }
-    if (!chosenCode) {
-      chosenCode = `DG-${uid.slice(0, 6).toUpperCase()}`;
+      if (!chosenCode) {
+        chosenCode = `JCP-${uid.slice(0, 6).toUpperCase()}`;
+      }
     }
   }
 
@@ -188,11 +191,76 @@ export async function reserveUniqueReferId(
     { merge: true }
   );
 
+  await syncWorkerDocument(db, {
+    uid,
+    referralId: chosenCode,
+    candidateId: resolvedCandidateId,
+    name: cleanName,
+  });
+
   return {
     ok: true,
     referId: chosenCode,
     candidateId: resolvedCandidateId,
   };
+}
+
+/**
+ * Ensures `workers/{uid}` exists and reflects the worker's active `referral_id`
+ * without ever modifying webhook-managed `total_joined` / `total_verified` counters.
+ */
+export async function syncWorkerDocument(
+  db: Firestore,
+  params: {
+    uid: string;
+    referralId: string;
+    candidateId?: string;
+    name?: string;
+  }
+): Promise<void> {
+  const { uid, referralId, candidateId, name } = params;
+  const cleanRef = referralId.trim().toUpperCase();
+  if (!uid || cleanRef.length < 3) return;
+
+  const workerRef = doc(db, 'workers', uid);
+  const nowIso = new Date().toISOString();
+  try {
+    const existingSnap = await getDoc(workerRef);
+    if (!existingSnap.exists()) {
+      await setDoc(workerRef, {
+        workerId: uid,
+        uid,
+        referral_id: cleanRef,
+        ...(candidateId ? { candidateId: candidateId.trim().slice(0, 64) } : {}),
+        ...(name ? { name: name.trim().slice(0, 160) } : {}),
+        total_joined: 0,
+        total_verified: 0,
+        updatedAt: nowIso,
+      });
+    } else {
+      const current = existingSnap.data();
+      const nextCand = candidateId ? candidateId.trim().slice(0, 64) : current.candidateId;
+      const nextName = name ? name.trim().slice(0, 160) : current.name;
+      if (
+        current.referral_id !== cleanRef ||
+        (nextCand && current.candidateId !== nextCand) ||
+        (nextName && current.name !== nextName)
+      ) {
+        await setDoc(
+          workerRef,
+          {
+            referral_id: cleanRef,
+            ...(nextCand ? { candidateId: nextCand } : {}),
+            ...(nextName ? { name: nextName } : {}),
+            updatedAt: nowIso,
+          },
+          { merge: true }
+        );
+      }
+    }
+  } catch (err) {
+    console.warn('Worker doc sync skipped:', err);
+  }
 }
 
 /**
@@ -234,6 +302,12 @@ export async function ensureAccountIds(
         ).catch(() => {})
       )
     );
+    await syncWorkerDocument(db, {
+      uid: params.uid,
+      referralId: existingRef,
+      candidateId,
+      name: cleanName,
+    });
     return { candidateId, referralId: existingRef };
   }
 

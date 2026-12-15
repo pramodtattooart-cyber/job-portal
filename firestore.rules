@@ -1,97 +1,183 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Master Authentication Signals
+    // =========================================================================
+    // 1. GLOBAL DEFAULT-DENY SAFETY NET
+    // Every collection must be explicitly matched and authorized below.
+    // =========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // 2. CORE AUTHENTICATION, RBAC & VALIDATION PRIMITIVES
+    // =========================================================================
     function isAuthenticated() {
       return request.auth != null;
     }
+
     function isAdmin() {
       return isAuthenticated() && (
         request.auth.token.admin == true ||
-        request.auth.token.email == 'pramodtattooart@gmail.com' ||
-        request.auth.token.email == 'admin@jobconnect.pro'
+        (request.auth.token.email == 'pramodtattooart@gmail.com' && request.auth.token.email_verified == true)
       );
     }
+
     function isOwner(userId) {
       return isAuthenticated() && request.auth.uid == userId;
     }
+
     function notEscalatingRole() {
       return !('role' in request.resource.data) || request.resource.data.role != 'admin';
     }
 
-    // Cryptographic single-use webhook signature check for External Website Vendor Sync
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isBoundedOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    // Cryptographic single-use webhook signature check for External Website Vendor Sync (/api/referrals/vendor-sync)
     function isValidWebhookVendorCreate(vendorId) {
       let cfgPath = /databases/$(database)/documents/system_config/webhook_bridge;
       let refPath = /databases/$(database)/documents/referral_codes/$(request.resource.data.referredByCode);
-      return exists(cfgPath) &&
+      return isValidId(vendorId) &&
+             request.resource.data.syncedFromExternal == true &&
+             request.resource.data.referredByCode is string &&
+             isValidId(request.resource.data.referredByCode) &&
+             request.resource.data.syncSignature is string &&
+             request.resource.data.syncSignature.size() == 64 &&
+             exists(cfgPath) &&
              exists(refPath) &&
              get(cfgPath).data.enabled == true &&
              get(cfgPath).data.webhookSecret is string &&
              get(cfgPath).data.webhookSecret.size() >= 12 &&
-             request.resource.data.syncedFromExternal == true &&
-             request.resource.data.referredByCode is string &&
              request.resource.data.candidateUid == get(refPath).data.candidateUid &&
-             request.resource.data.syncSignature is string &&
-             request.resource.data.syncSignature == hashing.sha256(get(cfgPath).data.webhookSecret + ':' + vendorId).toBase64();
+             request.resource.data.syncSignature == hashing.sha256(get(cfgPath).data.webhookSecret + ':' + vendorId).toHexString();
     }
 
-    // Admin-only System Configuration (Webhook Bridge Secrets, etc.)
+    // Cryptographic webhook signature check for Dukaango /api/track-referral
+    function isValidTrackReferralSignature(workerId, vendorId, sig) {
+      let cfgPath = /databases/$(database)/documents/system_config/webhook_bridge;
+      return isValidId(workerId) &&
+             isValidId(vendorId) &&
+             sig is string &&
+             sig.size() == 64 &&
+             exists(cfgPath) &&
+             get(cfgPath).data.enabled == true &&
+             get(cfgPath).data.webhookSecret is string &&
+             get(cfgPath).data.webhookSecret.size() >= 12 &&
+             sig == hashing.sha256(get(cfgPath).data.webhookSecret + ':' + workerId + ':' + vendorId).toHexString();
+    }
+
+    function isValidWorkerDoc(data, workerId) {
+      return isValidId(workerId) &&
+             data.keys().hasAll(['workerId', 'uid', 'referral_id', 'total_joined', 'total_verified']) &&
+             data.keys().hasOnly(['workerId', 'uid', 'referral_id', 'candidateId', 'name', 'total_joined', 'total_verified', 'lastVendorId', 'syncSignature', 'updatedAt']) &&
+             data.workerId == workerId &&
+             data.uid == workerId &&
+             data.referral_id is string &&
+             data.referral_id.size() >= 3 &&
+             data.referral_id.size() <= 64 &&
+             data.referral_id.matches('^[a-zA-Z0-9_\\-]+$') &&
+             isBoundedOptionalString(data, 'candidateId', 64) &&
+             isBoundedOptionalString(data, 'name', 160) &&
+             data.total_joined is int &&
+             data.total_joined >= 0 &&
+             data.total_verified is int &&
+             data.total_verified >= 0 &&
+             data.total_verified <= data.total_joined &&
+             (!('lastVendorId' in data) || isValidId(data.lastVendorId)) &&
+             isBoundedOptionalString(data, 'syncSignature', 128) &&
+             isBoundedOptionalString(data, 'updatedAt', 64);
+    }
+
+    function isValidReferredVendorDoc(data, workerId, vendorId) {
+      return isValidId(workerId) &&
+             isValidId(vendorId) &&
+             data.keys().hasAll(['vendor_id', 'workerId', 'referral_id', 'vendor_name', 'business_name', 'phone', 'status', 'timestamp']) &&
+             data.keys().hasOnly(['vendor_id', 'workerId', 'referral_id', 'vendor_name', 'business_name', 'phone', 'status', 'timestamp', 'joinedAt', 'verifiedAt', 'updatedAt', 'syncSignature']) &&
+             data.vendor_id == vendorId &&
+             data.workerId == workerId &&
+             data.referral_id is string &&
+             data.referral_id.size() >= 3 &&
+             data.referral_id.size() <= 64 &&
+             data.referral_id.matches('^[a-zA-Z0-9_\\-]+$') &&
+             data.vendor_name is string &&
+             data.vendor_name.size() >= 1 &&
+             data.vendor_name.size() <= 160 &&
+             data.business_name is string &&
+             data.business_name.size() >= 1 &&
+             data.business_name.size() <= 200 &&
+             data.phone is string &&
+             data.phone.size() >= 1 &&
+             data.phone.size() <= 32 &&
+             data.status in ['joined', 'verified'] &&
+             data.timestamp is string &&
+             data.timestamp.size() >= 8 &&
+             data.timestamp.size() <= 64 &&
+             isBoundedOptionalString(data, 'joinedAt', 64) &&
+             isBoundedOptionalString(data, 'verifiedAt', 64) &&
+             isBoundedOptionalString(data, 'updatedAt', 64) &&
+             isBoundedOptionalString(data, 'syncSignature', 128);
+    }
+
+    function isValidVendorPayload(data) {
+      return isBoundedOptionalString(data, 'name', 200) &&
+             isBoundedOptionalString(data, 'shopName', 200) &&
+             isBoundedOptionalString(data, 'ownerName', 200) &&
+             isBoundedOptionalString(data, 'mobile', 40) &&
+             isBoundedOptionalString(data, 'category', 160) &&
+             isBoundedOptionalString(data, 'businessType', 60) &&
+             isBoundedOptionalString(data, 'vendorReferId', 64) &&
+             isBoundedOptionalString(data, 'externalVendorId', 128) &&
+             isBoundedOptionalString(data, 'referredByCode', 64) &&
+             (!('commission' in data) || (data.commission is number && data.commission >= 0 && data.commission <= 1000));
+    }
+
+    function isSafeCandidateWalletUpdate(incoming, existing) {
+      let oldWallet = ('walletBalance' in existing && existing.walletBalance is number) ? existing.walletBalance : 0;
+      let oldEarnings = ('totalEarnings' in existing && existing.totalEarnings is number) ? existing.totalEarnings : 0;
+      return (!('walletBalance' in incoming) || (incoming.walletBalance is number && incoming.walletBalance >= 0 && incoming.walletBalance <= oldWallet + 250)) &&
+             (!('totalEarnings' in incoming) || (incoming.totalEarnings is number && incoming.totalEarnings >= 0 && incoming.totalEarnings <= oldEarnings + 250));
+    }
+
+    // =========================================================================
+    // 3. ADMIN-ONLY SYSTEM CONFIG & PUBLIC READ-ONLY SITE SETTINGS
+    // =========================================================================
     match /system_config/{docId} {
       allow read, write: if isAdmin();
     }
 
-    // Public Site Settings: Contact Support, Legal Policies (Terms/Privacy/Returns/FAQ), Payment & Platform Config
-    // Readable globally in real time; Editable ONLY by Admin
+    match /site_settings/referral_sequence {
+      allow read: if isAuthenticated();
+      allow create: if isAdmin() || (
+        isAuthenticated() &&
+        request.resource.data.keys().hasOnly(['nextNumber', 'updatedAt']) &&
+        request.resource.data.nextNumber == 10002
+      );
+      allow update: if isAdmin() || (
+        isAuthenticated() &&
+        request.resource.data.keys().hasOnly(['nextNumber', 'updatedAt']) &&
+        request.resource.data.nextNumber is int &&
+        resource.data.nextNumber is int &&
+        request.resource.data.nextNumber == resource.data.nextNumber + 1
+      );
+      allow delete: if isAdmin();
+    }
+
     match /site_settings/{docId} {
       allow read: if true;
       allow write: if isAdmin();
     }
 
-    // Live Help Center Support Tickets (Isolated per User; Admin has full inbox & reply access)
-    match /help_requests/{ticketId} {
-      allow list: if isAdmin() || (isAuthenticated() && resource.data.userUid == request.auth.uid);
-      allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.userUid == request.auth.uid));
-      allow create: if isAdmin() || (
-        isAuthenticated() &&
-        request.resource.data.userUid == request.auth.uid &&
-        request.resource.data.subject is string &&
-        request.resource.data.subject.size() > 0 &&
-        request.resource.data.subject.size() <= 200 &&
-        request.resource.data.message is string &&
-        request.resource.data.message.size() > 0 &&
-        request.resource.data.message.size() <= 3000 &&
-        (!('status' in request.resource.data) || request.resource.data.status == 'New') &&
-        (!('adminReply' in request.resource.data) || request.resource.data.adminReply == '')
-      );
-      allow update, delete: if isAdmin();
+    match /payment_gateways/{name} {
+      allow read: if true;
+      allow write: if isAdmin();
     }
 
-    // Refer ID Synchronization Audit Logs (Isolated per Agent; Admin sees all)
-    match /refer_id_sync_logs/{logId} {
-      allow list: if isAdmin() || (isAuthenticated() && resource.data.agentUid == request.auth.uid);
-      allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.agentUid == request.auth.uid));
-      allow create: if isAdmin() || (isAuthenticated() && request.resource.data.agentUid == request.auth.uid);
-      allow update, delete: if isAdmin();
-    }
-
-    // Referral Code Lookup Registry (Duplicate Refer ID protected: non-admins cannot hijack another agent's code)
-    match /referral_codes/{code} {
-      allow get: if true;
-      allow list: if isAdmin();
-      allow create: if isAdmin() || (
-        isAuthenticated() &&
-        request.resource.data.candidateUid == request.auth.uid &&
-        !exists(/databases/$(database)/documents/referral_codes/$(code))
-      );
-      allow update: if isAdmin() || (
-        isAuthenticated() &&
-        resource.data.candidateUid == request.auth.uid &&
-        request.resource.data.candidateUid == request.auth.uid
-      );
-      allow delete: if isAdmin();
-    }
-
-    // Public Nodes
     match /jobs/{jobId} {
       allow read: if true;
       allow write: if isAdmin();
@@ -112,163 +198,449 @@ service cloud.firestore {
       allow write: if isAdmin();
     }
 
-    // Persistent Training Progress & Video Replay Tracking
-    // Strictly isolated per User; Admin has full tracking visibility.
-    // Replaying a video can NEVER reset completed/trainingCompleted from true back to false.
-    match /training_progress/{uid} {
-      allow get: if isAdmin() || isOwner(uid);
+    // =========================================================================
+    // 4. SUPPORT TICKETS & REFERRAL CODE REGISTRY
+    // =========================================================================
+    match /help_requests/{ticketId} {
+      allow list: if isAdmin() || (isAuthenticated() && resource.data.userUid == request.auth.uid);
+      allow get: if isValidId(ticketId) && (isAdmin() || (isAuthenticated() && (resource == null || resource.data.userUid == request.auth.uid)));
+      allow create: if isValidId(ticketId) && (isAdmin() || (
+        isAuthenticated() &&
+        request.resource.data.userUid == request.auth.uid &&
+        request.resource.data.subject is string &&
+        request.resource.data.subject.size() > 0 &&
+        request.resource.data.subject.size() <= 200 &&
+        request.resource.data.message is string &&
+        request.resource.data.message.size() > 0 &&
+        request.resource.data.message.size() <= 3000 &&
+        (!('status' in request.resource.data) || request.resource.data.status == 'New') &&
+        (!('adminReply' in request.resource.data) || request.resource.data.adminReply == '')
+      ));
+      allow update, delete: if isValidId(ticketId) && isAdmin();
+    }
+
+    match /refer_id_sync_logs/{logId} {
+      allow list: if isAdmin() || (isAuthenticated() && resource.data.agentUid == request.auth.uid);
+      allow get: if isValidId(logId) && (isAdmin() || (isAuthenticated() && (resource == null || resource.data.agentUid == request.auth.uid)));
+      allow create: if isValidId(logId) && (isAdmin() || (
+        isAuthenticated() &&
+        request.resource.data.agentUid == request.auth.uid &&
+        request.resource.data.status in ['Success', 'Pending', 'Failed', 'Unconfigured'] &&
+        isBoundedOptionalString(request.resource.data, 'referId', 64) &&
+        isBoundedOptionalString(request.resource.data, 'message', 1000)
+      ));
+      allow update, delete: if isValidId(logId) && isAdmin();
+    }
+
+    // Referral Code Lookup Registry (Public single-doc get for /api/referrals/verify; duplicate-hijack protected)
+    match /referral_codes/{code} {
+      allow get: if isValidId(code) && code.size() >= 3;
       allow list: if isAdmin();
-      allow create: if isAdmin() || (isOwner(uid) && request.resource.data.uid == request.auth.uid);
-      allow update: if isAdmin() || (
+      allow create: if isValidId(code) && code.size() >= 3 && (isAdmin() || (
+        isAuthenticated() &&
+        request.resource.data.candidateUid == request.auth.uid &&
+        isBoundedOptionalString(request.resource.data, 'candidateName', 160) &&
+        isBoundedOptionalString(request.resource.data, 'referralId', 64) &&
+        !exists(/databases/$(database)/documents/referral_codes/$(code))
+      ));
+      allow update: if isValidId(code) && code.size() >= 3 && (isAdmin() || (
+        isAuthenticated() &&
+        resource.data.candidateUid == request.auth.uid &&
+        request.resource.data.candidateUid == request.auth.uid &&
+        isBoundedOptionalString(request.resource.data, 'candidateName', 160) &&
+        isBoundedOptionalString(request.resource.data, 'referralId', 64)
+      ));
+      allow delete: if isValidId(code) && isAdmin();
+    }
+
+    // =========================================================================
+    // 5. TRAINING PROGRESS & CANDIDATE APPLICATIONS / PROFILES (PII ISOLATED)
+    // =========================================================================
+    match /training_progress/{uid} {
+      allow get: if isValidId(uid) && (isAdmin() || isOwner(uid));
+      allow list: if isAdmin();
+      allow create: if isValidId(uid) && (isAdmin() || (isOwner(uid) && request.resource.data.uid == request.auth.uid));
+      allow update: if isValidId(uid) && (isAdmin() || (
         isOwner(uid) &&
         request.resource.data.uid == request.auth.uid &&
         (!('trainingCompleted' in resource.data) || resource.data.trainingCompleted != true || request.resource.data.trainingCompleted == true)
-      );
-      allow delete: if isAdmin();
+      ));
+      allow delete: if isValidId(uid) && isAdmin();
 
       match /videos/{videoId} {
-        allow read: if isAdmin() || isOwner(uid);
-        allow create: if isAdmin() || isOwner(uid);
-        allow update: if isAdmin() || (
+        allow get: if isValidId(uid) && isValidId(videoId) && (isAdmin() || isOwner(uid));
+        allow list: if isValidId(uid) && (isAdmin() || isOwner(uid));
+        allow create: if isValidId(uid) && isValidId(videoId) && (isAdmin() || isOwner(uid));
+        allow update: if isValidId(uid) && isValidId(videoId) && (isAdmin() || (
           isOwner(uid) &&
           (!('completed' in resource.data) || resource.data.completed != true || request.resource.data.completed == true)
-        );
-        allow delete: if isAdmin();
+        ));
+        allow delete: if isValidId(uid) && isValidId(videoId) && isAdmin();
       }
     }
 
-    // Candidate Applications
     match /applications/{appId} {
       allow list: if isAdmin() || (isAuthenticated() && resource.data.candidateUid == request.auth.uid);
-      allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.candidateUid == request.auth.uid));
-      allow create: if isAdmin() || (isAuthenticated() && request.resource.data.candidateUid == request.auth.uid);
-      allow update, delete: if isAdmin();
+      allow get: if isValidId(appId) && (isAdmin() || (isAuthenticated() && (resource == null || resource.data.candidateUid == request.auth.uid)));
+      allow create: if isValidId(appId) && (isAdmin() || (
+        isAuthenticated() &&
+        request.resource.data.candidateUid == request.auth.uid &&
+        (!('status' in request.resource.data) || request.resource.data.status in ['Submitted', 'Pending']) &&
+        (!('kycStatus' in request.resource.data) || request.resource.data.kycStatus == 'Pending')
+      ));
+      allow update, delete: if isValidId(appId) && isAdmin();
     }
 
-    // Candidate / Agent Profiles (PII protected; non-admins can NEVER modify or escalate their role or reset completed training)
     match /candidates/{uid} {
-      allow get: if isAdmin() || isOwner(uid);
+      allow get: if isValidId(uid) && (isAdmin() || isOwner(uid));
       allow list: if isAdmin();
-      allow create: if isAdmin() || (isOwner(uid) && notEscalatingRole() && (!('role' in request.resource.data) || request.resource.data.role in ['agent', 'candidate', 'vendor', 'user']));
-      allow update: if isAdmin() || (
+      allow create: if isValidId(uid) && (isAdmin() || (
         isOwner(uid) &&
         notEscalatingRole() &&
-        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role']) &&
+        (!('role' in request.resource.data) || request.resource.data.role in ['agent', 'candidate', 'vendor', 'user']) &&
+        (!('walletBalance' in request.resource.data) || (request.resource.data.walletBalance is number && request.resource.data.walletBalance >= 0 && request.resource.data.walletBalance <= 250)) &&
+        (!('totalEarnings' in request.resource.data) || (request.resource.data.totalEarnings is number && request.resource.data.totalEarnings >= 0 && request.resource.data.totalEarnings <= 250))
+      ));
+      allow update: if isValidId(uid) && (isAdmin() || (
+        isOwner(uid) &&
+        notEscalatingRole() &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'approvedCommission', 'withdrawnAmount']) &&
+        (!('referredByUid' in resource.data) || !(resource.data.referredByUid is string) || resource.data.referredByUid == '' || request.resource.data.referredByUid == resource.data.referredByUid) &&
+        (!('referredByCode' in resource.data) || !(resource.data.referredByCode is string) || resource.data.referredByCode == '' || request.resource.data.referredByCode == resource.data.referredByCode) &&
+        isSafeCandidateWalletUpdate(request.resource.data, resource.data) &&
         (!('trainingCompleted' in resource.data) || resource.data.trainingCompleted != true || !('trainingCompleted' in request.resource.data) || request.resource.data.trainingCompleted == true)
-      );
-      allow delete: if isAdmin();
+      ));
+      allow delete: if isValidId(uid) && isAdmin();
     }
 
-    // Financial Hub
+    // =========================================================================
+    // 5B. ADMIN-CONTROLLED REFERRAL RELATIONSHIPS, COMMISSIONS & AUDIT HISTORY
+    // =========================================================================
+    match /candidate_referrals/{referredUid} {
+      allow get: if isValidId(referredUid) && (
+        isAdmin() ||
+        (isAuthenticated() && (resource == null || resource.data.referredUid == request.auth.uid || resource.data.referrerUid == request.auth.uid))
+      );
+      allow list: if isAdmin() || (
+        isAuthenticated() && (resource.data.referrerUid == request.auth.uid || resource.data.referredUid == request.auth.uid)
+      );
+      allow create: if isValidId(referredUid) && (isAdmin() || (
+        isAuthenticated() &&
+        request.resource.data.referredUid == request.auth.uid &&
+        request.resource.data.referredUid == referredUid &&
+        request.resource.data.referrerUid is string &&
+        isValidId(request.resource.data.referrerUid) &&
+        request.resource.data.referrerUid != request.auth.uid &&
+        request.resource.data.referrerCode is string &&
+        request.resource.data.referrerCode.size() >= 3 &&
+        request.resource.data.referrerCode.size() <= 64 &&
+        request.resource.data.commissionStatus == 'Pending' &&
+        request.resource.data.eligibilityStatus in ['Pending', 'Eligible'] &&
+        !exists(/databases/$(database)/documents/candidate_referrals/$(referredUid))
+      ));
+      allow update: if isValidId(referredUid) && (isAdmin() || (
+        isAuthenticated() &&
+        resource.data.referredUid == request.auth.uid &&
+        request.resource.data.referredUid == request.auth.uid &&
+        request.resource.data.referrerUid == resource.data.referrerUid &&
+        request.resource.data.referrerCode == resource.data.referrerCode &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['referrerUid', 'referrerCode', 'referrerName', 'referredUid', 'commissionAmount']) &&
+        !(resource.data.commissionStatus in ['Approved', 'Paid', 'Rejected', 'Held']) &&
+        request.resource.data.commissionStatus in ['Pending', 'Eligible']
+      ));
+      allow delete: if isValidId(referredUid) && isAdmin();
+    }
+
+    match /referral_commissions/{referredUid} {
+      allow get: if isValidId(referredUid) && (
+        isAdmin() ||
+        (isAuthenticated() && (resource == null || resource.data.referrerUid == request.auth.uid || resource.data.referredUid == request.auth.uid))
+      );
+      allow list: if isAdmin() || (
+        isAuthenticated() && (resource.data.referrerUid == request.auth.uid || resource.data.referredUid == request.auth.uid)
+      );
+      allow create: if isValidId(referredUid) && (isAdmin() || (
+        isAuthenticated() &&
+        request.resource.data.referredUid == request.auth.uid &&
+        request.resource.data.referredUid == referredUid &&
+        request.resource.data.referrerUid is string &&
+        isValidId(request.resource.data.referrerUid) &&
+        request.resource.data.referrerUid != request.auth.uid &&
+        request.resource.data.creditedToWallet == false &&
+        request.resource.data.amount is number &&
+        request.resource.data.amount >= 0 &&
+        request.resource.data.amount <= 50000 &&
+        request.resource.data.status in ['Pending', 'Eligible'] &&
+        !exists(/databases/$(database)/documents/referral_commissions/$(referredUid))
+      ));
+      allow update: if isValidId(referredUid) && (isAdmin() || (
+        isAuthenticated() &&
+        resource.data.referredUid == request.auth.uid &&
+        resource.data.creditedToWallet == false &&
+        request.resource.data.creditedToWallet == false &&
+        request.resource.data.referrerUid == resource.data.referrerUid &&
+        request.resource.data.referredUid == resource.data.referredUid &&
+        request.resource.data.amount == resource.data.amount &&
+        !(resource.data.status in ['Approved', 'Paid', 'Rejected', 'Held']) &&
+        request.resource.data.status in ['Pending', 'Eligible']
+      ));
+      allow delete: if isValidId(referredUid) && isAdmin();
+    }
+
+    match /commission_history/{historyId} {
+      allow get: if isValidId(historyId) && (
+        isAdmin() ||
+        (isAuthenticated() && (resource == null || resource.data.referrerUid == request.auth.uid || resource.data.actorUid == request.auth.uid))
+      );
+      allow list: if isAdmin() || (
+        isAuthenticated() && (resource.data.referrerUid == request.auth.uid || resource.data.actorUid == request.auth.uid)
+      );
+      allow create: if isValidId(historyId) && (isAdmin() || (
+        isAuthenticated() &&
+        request.resource.data.actorUid == request.auth.uid &&
+        request.resource.data.eventType in ['ReferralRegistered', 'EligibilityUpdated', 'WithdrawalRequested'] &&
+        isBoundedOptionalString(request.resource.data, 'note', 500)
+      ));
+      allow update, delete: if isValidId(historyId) && isAdmin();
+    }
+
+    // =========================================================================
+    // 6. WORKERS REFERRAL TRACKING & ATOMIC AGGREGATE COUNTERS
+    // =========================================================================
+    match /workers/{workerId} {
+      allow get: if isValidId(workerId) && (isAdmin() || isOwner(workerId));
+      allow list: if isAdmin();
+      allow create: if isAdmin() || (
+        isOwner(workerId) &&
+        isValidWorkerDoc(request.resource.data, workerId) &&
+        request.resource.data.total_joined == 0 &&
+        request.resource.data.total_verified == 0 &&
+        !('syncSignature' in request.resource.data) &&
+        !('lastVendorId' in request.resource.data)
+      ) || (
+        isValidWorkerDoc(request.resource.data, workerId) &&
+        'lastVendorId' in request.resource.data &&
+        'syncSignature' in request.resource.data &&
+        isValidTrackReferralSignature(workerId, request.resource.data.lastVendorId, request.resource.data.syncSignature) &&
+        !exists(/databases/$(database)/documents/workers/$(workerId)/referred_vendors/$(request.resource.data.lastVendorId)) &&
+        existsAfter(/databases/$(database)/documents/workers/$(workerId)/referred_vendors/$(request.resource.data.lastVendorId)) &&
+        request.resource.data.total_joined == 1 &&
+        request.resource.data.total_verified == (
+          getAfter(/databases/$(database)/documents/workers/$(workerId)/referred_vendors/$(request.resource.data.lastVendorId)).data.status == 'verified' ? 1 : 0
+        )
+      );
+      allow update: if isAdmin() || (
+        isOwner(workerId) &&
+        isValidWorkerDoc(request.resource.data, workerId) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['referral_id', 'candidateId', 'name', 'updatedAt'])
+      ) || (
+        isValidWorkerDoc(request.resource.data, workerId) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['referral_id', 'candidateId', 'name', 'total_joined', 'total_verified', 'lastVendorId', 'syncSignature', 'updatedAt']) &&
+        'lastVendorId' in request.resource.data &&
+        'syncSignature' in request.resource.data &&
+        isValidTrackReferralSignature(workerId, request.resource.data.lastVendorId, request.resource.data.syncSignature) &&
+        (
+          (
+            !exists(/databases/$(database)/documents/workers/$(workerId)/referred_vendors/$(request.resource.data.lastVendorId)) &&
+            existsAfter(/databases/$(database)/documents/workers/$(workerId)/referred_vendors/$(request.resource.data.lastVendorId)) &&
+            request.resource.data.total_joined == (('total_joined' in resource.data ? resource.data.total_joined : 0) + 1) &&
+            request.resource.data.total_verified == (
+              ('total_verified' in resource.data ? resource.data.total_verified : 0) +
+              (getAfter(/databases/$(database)/documents/workers/$(workerId)/referred_vendors/$(request.resource.data.lastVendorId)).data.status == 'verified' ? 1 : 0)
+            )
+          ) || (
+            exists(/databases/$(database)/documents/workers/$(workerId)/referred_vendors/$(request.resource.data.lastVendorId)) &&
+            get(/databases/$(database)/documents/workers/$(workerId)/referred_vendors/$(request.resource.data.lastVendorId)).data.status == 'joined' &&
+            getAfter(/databases/$(database)/documents/workers/$(workerId)/referred_vendors/$(request.resource.data.lastVendorId)).data.status == 'verified' &&
+            request.resource.data.total_joined == ('total_joined' in resource.data ? resource.data.total_joined : 0) &&
+            request.resource.data.total_verified == (('total_verified' in resource.data ? resource.data.total_verified : 0) + 1)
+          )
+        )
+      );
+      allow delete: if isValidId(workerId) && isAdmin();
+
+      match /referred_vendors/{vendorId} {
+        allow get: if isValidId(workerId) && isValidId(vendorId) && (isAdmin() || isOwner(workerId));
+        allow list: if isValidId(workerId) && (isAdmin() || isOwner(workerId));
+        allow create: if isAdmin() || (
+          isValidReferredVendorDoc(request.resource.data, workerId, vendorId) &&
+          'syncSignature' in request.resource.data &&
+          isValidTrackReferralSignature(workerId, vendorId, request.resource.data.syncSignature) &&
+          existsAfter(/databases/$(database)/documents/workers/$(workerId)) &&
+          getAfter(/databases/$(database)/documents/workers/$(workerId)).data.total_joined == (
+            (exists(/databases/$(database)/documents/workers/$(workerId)) && 'total_joined' in get(/databases/$(database)/documents/workers/$(workerId)).data
+              ? get(/databases/$(database)/documents/workers/$(workerId)).data.total_joined
+              : 0) + 1
+          ) &&
+          getAfter(/databases/$(database)/documents/workers/$(workerId)).data.total_verified == (
+            (exists(/databases/$(database)/documents/workers/$(workerId)) && 'total_verified' in get(/databases/$(database)/documents/workers/$(workerId)).data
+              ? get(/databases/$(database)/documents/workers/$(workerId)).data.total_verified
+              : 0) + (request.resource.data.status == 'verified' ? 1 : 0)
+          )
+        );
+        allow update: if isAdmin() || (
+          isValidReferredVendorDoc(request.resource.data, workerId, vendorId) &&
+          'syncSignature' in request.resource.data &&
+          isValidTrackReferralSignature(workerId, vendorId, request.resource.data.syncSignature) &&
+          request.resource.data.vendor_id == resource.data.vendor_id &&
+          request.resource.data.workerId == resource.data.workerId &&
+          (
+            (
+              resource.data.status == 'joined' &&
+              request.resource.data.status == 'verified' &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['vendor_name', 'business_name', 'phone', 'status', 'timestamp', 'verifiedAt', 'updatedAt', 'syncSignature']) &&
+              exists(/databases/$(database)/documents/workers/$(workerId)) &&
+              getAfter(/databases/$(database)/documents/workers/$(workerId)).data.total_joined == get(/databases/$(database)/documents/workers/$(workerId)).data.total_joined &&
+              getAfter(/databases/$(database)/documents/workers/$(workerId)).data.total_verified == get(/databases/$(database)/documents/workers/$(workerId)).data.total_verified + 1
+            ) || (
+              request.resource.data.status == resource.data.status &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['vendor_name', 'business_name', 'phone', 'timestamp', 'updatedAt', 'syncSignature'])
+            )
+          )
+        );
+        allow delete: if isValidId(workerId) && isValidId(vendorId) && isAdmin();
+      }
+    }
+
+    // =========================================================================
+    // 7. FINANCIAL HUB, VENDORS, NOTIFICATIONS & ACTIVATIONS
+    // =========================================================================
     match /payouts/{payoutId} {
       allow list: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.candidateUid == request.auth.uid));
-      allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.candidateUid == request.auth.uid));
-      allow create: if isAdmin() || (isAuthenticated() && request.resource.data.candidateUid == request.auth.uid);
-      allow update, delete: if isAdmin();
+      allow get: if isValidId(payoutId) && (isAdmin() || (isAuthenticated() && (resource == null || resource.data.candidateUid == request.auth.uid)));
+      allow create: if isValidId(payoutId) && (isAdmin() || (
+        isAuthenticated() &&
+        request.resource.data.candidateUid == request.auth.uid &&
+        request.resource.data.amount is number &&
+        request.resource.data.amount >= 1 &&
+        request.resource.data.amount <= 500000 &&
+        (!('status' in request.resource.data) || request.resource.data.status in ['Pending', 'Requested'])
+      ));
+      allow update, delete: if isValidId(payoutId) && isAdmin();
     }
 
-    // Vendors (onboarded by candidate OR synced securely from external website via Referral ID)
     match /vendors/{vendorId} {
       allow list: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.candidateUid == request.auth.uid));
-      allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.candidateUid == request.auth.uid));
-      allow create: if isAdmin() || (isAuthenticated() && request.resource.data.candidateUid == request.auth.uid) || isValidWebhookVendorCreate(vendorId);
-      allow update: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.candidateUid == request.auth.uid));
-      allow delete: if isAdmin();
+      allow get: if isValidId(vendorId) && (isAdmin() || (isAuthenticated() && (resource == null || resource.data.candidateUid == request.auth.uid)));
+      allow create: if isValidId(vendorId) && (
+        isAdmin() ||
+        (isAuthenticated() && request.resource.data.candidateUid == request.auth.uid && isValidVendorPayload(request.resource.data)) ||
+        (isValidWebhookVendorCreate(vendorId) && isValidVendorPayload(request.resource.data))
+      );
+      allow update: if isValidId(vendorId) && (isAdmin() || (
+        isAuthenticated() &&
+        resource.data.candidateUid == request.auth.uid &&
+        request.resource.data.candidateUid == request.auth.uid &&
+        isValidVendorPayload(request.resource.data) &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['commission', 'syncedFromExternal', 'syncSignature', 'referredByCode'])
+      ));
+      allow delete: if isValidId(vendorId) && isAdmin();
     }
 
     match /transactions/{txnId} {
       allow list: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.userId == request.auth.uid));
-      allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.userId == request.auth.uid));
-      allow create: if isAdmin() || (isAuthenticated() && request.resource.data.userId == request.auth.uid);
-      allow update, delete: if isAdmin();
-    }
-
-    match /payment_gateways/{name} {
-      allow read: if true;
-      allow write: if isAdmin();
+      allow get: if isValidId(txnId) && (isAdmin() || (isAuthenticated() && (resource == null || resource.data.userId == request.auth.uid)));
+      allow create: if isValidId(txnId) && (isAdmin() || (
+        isAuthenticated() &&
+        request.resource.data.userId == request.auth.uid &&
+        request.resource.data.amount is number &&
+        request.resource.data.amount >= 0 &&
+        request.resource.data.amount <= 100000 &&
+        (!('type' in request.resource.data) || request.resource.data.type != 'payout') &&
+        (!('status' in request.resource.data) || request.resource.data.status in ['Pending', 'Success', 'Approved'])
+      ));
+      allow update, delete: if isValidId(txnId) && isAdmin();
     }
 
     match /notifications/{id} {
-      allow list: if isAuthenticated() && (resource == null || resource.data.userId == request.auth.uid);
-      allow get, update, delete: if isAuthenticated() && (resource == null || resource.data.userId == request.auth.uid);
-      allow create: if isAdmin();
+      allow list: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.userId == request.auth.uid));
+      allow get: if isValidId(id) && (isAdmin() || (isAuthenticated() && (resource == null || resource.data.userId == request.auth.uid)));
+      allow create: if isValidId(id) && isAdmin();
+      allow update: if isValidId(id) && (isAdmin() || (
+        isAuthenticated() &&
+        resource.data.userId == request.auth.uid &&
+        request.resource.data.userId == request.auth.uid &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'isRead', 'readAt', 'updatedAt'])
+      ));
+      allow delete: if isValidId(id) && (isAdmin() || (isAuthenticated() && resource.data.userId == request.auth.uid));
     }
 
     match /activations/{id} {
       allow list: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.candidateUid == request.auth.uid));
-      allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.candidateUid == request.auth.uid));
-      allow create: if isAdmin() || (isAuthenticated() && request.resource.data.candidateUid == request.auth.uid);
-      allow update, delete: if isAdmin();
+      allow get: if isValidId(id) && (isAdmin() || (isAuthenticated() && (resource == null || resource.data.candidateUid == request.auth.uid)));
+      allow create: if isValidId(id) && (isAdmin() || (
+        isAuthenticated() &&
+        request.resource.data.candidateUid == request.auth.uid &&
+        (!('status' in request.resource.data) || request.resource.data.status in ['Pending', 'Submitted'])
+      ));
+      allow update, delete: if isValidId(id) && isAdmin();
     }
 
-    // Business Diary / Notebook CRM (Strictly isolated per Agent ownerUid; Admin has full oversight)
+    // =========================================================================
+    // 8. BUSINESS DIARY / NOTEBOOK CRM (STRICT PER-AGENT ISOLATION)
+    // =========================================================================
     match /notebook_clients/{clientId} {
       allow list: if isAdmin() || (isAuthenticated() && resource.data.ownerUid == request.auth.uid);
-      allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.ownerUid == request.auth.uid));
-      allow create: if isAdmin() || (
+      allow get: if isValidId(clientId) && (isAdmin() || (isAuthenticated() && (resource == null || resource.data.ownerUid == request.auth.uid)));
+      allow create: if isValidId(clientId) && (isAdmin() || (
         isAuthenticated() &&
         request.resource.data.ownerUid == request.auth.uid &&
         (!('clientVerificationStatus' in request.resource.data) || request.resource.data.clientVerificationStatus == 'PENDING') &&
         (!('notebookVerificationStatus' in request.resource.data) || request.resource.data.notebookVerificationStatus == 'PENDING')
-      );
-      allow update: if isAdmin() || (
+      ));
+      allow update: if isValidId(clientId) && (isAdmin() || (
         isAuthenticated() &&
         resource.data.ownerUid == request.auth.uid &&
         request.resource.data.ownerUid == request.auth.uid &&
         !request.resource.data.diff(resource.data).affectedKeys().hasAny(['clientVerificationStatus', 'notebookVerificationStatus', 'verificationRemarks', 'verifiedBy', 'verifiedAt'])
-      );
-      allow delete: if isAdmin();
+      ));
+      allow delete: if isValidId(clientId) && isAdmin();
     }
 
     match /notebook_client_notes/{noteId} {
       allow list: if isAdmin() || (isAuthenticated() && resource.data.ownerUid == request.auth.uid);
-      allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.ownerUid == request.auth.uid));
-      allow create: if isAdmin() || (isAuthenticated() && request.resource.data.ownerUid == request.auth.uid);
-      allow update, delete: if isAdmin();
+      allow get: if isValidId(noteId) && (isAdmin() || (isAuthenticated() && (resource == null || resource.data.ownerUid == request.auth.uid)));
+      allow create: if isValidId(noteId) && (isAdmin() || (isAuthenticated() && request.resource.data.ownerUid == request.auth.uid));
+      allow update, delete: if isValidId(noteId) && isAdmin();
     }
 
     match /notebook_voice_notes/{voiceId} {
       allow list: if isAdmin() || (isAuthenticated() && resource.data.ownerUid == request.auth.uid);
-      allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.ownerUid == request.auth.uid));
-      allow create: if isAdmin() || (isAuthenticated() && request.resource.data.ownerUid == request.auth.uid);
-      allow update, delete: if isAdmin();
+      allow get: if isValidId(voiceId) && (isAdmin() || (isAuthenticated() && (resource == null || resource.data.ownerUid == request.auth.uid)));
+      allow create: if isValidId(voiceId) && (isAdmin() || (isAuthenticated() && request.resource.data.ownerUid == request.auth.uid));
+      allow update, delete: if isValidId(voiceId) && isAdmin();
     }
 
     match /notebook_followups/{followUpId} {
       allow list: if isAdmin() || (isAuthenticated() && resource.data.ownerUid == request.auth.uid);
-      allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.ownerUid == request.auth.uid));
-      allow create: if isAdmin() || (isAuthenticated() && request.resource.data.ownerUid == request.auth.uid);
-      allow update: if isAdmin() || (
+      allow get: if isValidId(followUpId) && (isAdmin() || (isAuthenticated() && (resource == null || resource.data.ownerUid == request.auth.uid)));
+      allow create: if isValidId(followUpId) && (isAdmin() || (isAuthenticated() && request.resource.data.ownerUid == request.auth.uid));
+      allow update: if isValidId(followUpId) && (isAdmin() || (
         isAuthenticated() &&
         resource.data.ownerUid == request.auth.uid &&
         request.resource.data.ownerUid == request.auth.uid
-      );
-      allow delete: if isAdmin();
+      ));
+      allow delete: if isValidId(followUpId) && isAdmin();
     }
 
     match /notebook_documents/{docId} {
       allow list: if isAdmin() || (isAuthenticated() && resource.data.ownerUid == request.auth.uid);
-      allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.ownerUid == request.auth.uid));
-      allow create: if isAdmin() || (isAuthenticated() && request.resource.data.ownerUid == request.auth.uid);
-      allow update, delete: if isAdmin();
+      allow get: if isValidId(docId) && (isAdmin() || (isAuthenticated() && (resource == null || resource.data.ownerUid == request.auth.uid)));
+      allow create: if isValidId(docId) && (isAdmin() || (isAuthenticated() && request.resource.data.ownerUid == request.auth.uid));
+      allow update, delete: if isValidId(docId) && isAdmin();
     }
 
     match /notebook_verifications/{verId} {
       allow list: if isAdmin() || (isAuthenticated() && resource.data.ownerUid == request.auth.uid);
-      allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.ownerUid == request.auth.uid));
-      allow create, update, delete: if isAdmin();
+      allow get: if isValidId(verId) && (isAdmin() || (isAuthenticated() && (resource == null || resource.data.ownerUid == request.auth.uid)));
+      allow create, update, delete: if isValidId(verId) && isAdmin();
     }
 
     match /notebook_activity_logs/{logId} {
       allow list: if isAdmin() || (isAuthenticated() && resource.data.ownerUid == request.auth.uid);
-      allow get: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.ownerUid == request.auth.uid));
-      allow create: if isAdmin() || (isAuthenticated() && request.resource.data.ownerUid == request.auth.uid);
-      allow update, delete: if isAdmin();
-    }
-
-    // System Catch-all (Security Lockdown)
-    match /{document=**} {
-      allow read, write: if isAdmin();
+      allow get: if isValidId(logId) && (isAdmin() || (isAuthenticated() && (resource == null || resource.data.ownerUid == request.auth.uid)));
+      allow create: if isValidId(logId) && (isAdmin() || (isAuthenticated() && request.resource.data.ownerUid == request.auth.uid));
+      allow update, delete: if isValidId(logId) && isAdmin();
     }
   }
 }

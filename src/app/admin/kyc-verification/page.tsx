@@ -1,8 +1,9 @@
 
 'use client';
 
-import { useFirestore, useCollection } from '@/firebase';
+import { useFirestore, useCollection, useUser } from '@/firebase';
 import { collection, doc, updateDoc } from 'firebase/firestore';
+import { evaluateAndSyncReferralEligibility } from '@/lib/referral-system';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Badge } from '@/components/ui/badge';
@@ -27,6 +28,7 @@ import Image from 'next/image';
 
 export default function KycVerificationAdminPage() {
   const db = useFirestore();
+  const { user } = useUser();
   const { data: candidates, loading } = useCollection<CandidateProfile>(db ? collection(db, 'candidates') : null);
   const { toast } = useToast();
 
@@ -35,8 +37,9 @@ export default function KycVerificationAdminPage() {
   const handleKycStatus = async (candidate: any, status: 'Approved' | 'Verified' | 'Rejected') => {
     if (!db) return;
     const nowIso = new Date().toISOString();
+    const targetUid = candidate.uid || candidate.id;
     try {
-      await updateDoc(doc(db, 'candidates', candidate.uid || candidate.id), {
+      await updateDoc(doc(db, 'candidates', targetUid), {
         kycStatus: status,
         applicationStatus: status === 'Rejected' ? 'Rejected' : 'Approved',
         adminApprovedAt: status === 'Rejected' ? null : nowIso,
@@ -48,6 +51,12 @@ export default function KycVerificationAdminPage() {
           reviewedAt: nowIso,
         }).catch(() => {});
       }
+      await evaluateAndSyncReferralEligibility(
+        db,
+        targetUid,
+        { profileVerified: status !== 'Rejected' },
+        { uid: user?.uid, email: user?.email || '' }
+      );
       toast({
         title: status === 'Rejected' ? 'Documents Rejected' : 'Approved!',
         description:
