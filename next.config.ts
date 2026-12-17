@@ -39,18 +39,30 @@ export default function nextConfig(phase: string): NextConfig {
         'node_modules/xlsx/**',
         'node_modules/jspdf*/**',
         'node_modules/recharts/**',
+        'node_modules/lucide-react/**',
+        'node_modules/@radix-ui/**',
+        'node_modules/date-fns/**',
+        'node_modules/react-day-picker/**',
+        'node_modules/react-slick/**',
+        'node_modules/slick-carousel/**',
+        'node_modules/react-signature-canvas/**',
+        'node_modules/qrcode.react/**',
+        'node_modules/react-qr-code/**',
+        'node_modules/lodash/**',
+        'public/**',
+        '.next/cache/**',
         '.next-dev/**',
         '.git/**',
       ],
     },
     experimental: {
       webpackMemoryOptimizations: true,
-      webpackBuildWorker: true,
+      webpackBuildWorker: false,
       parallelServerCompiles: false,
-      parallelServerBuildTraces: true,
+      parallelServerBuildTraces: false,
       serverMinification: false,
       preloadEntriesOnStart: false,
-      cpus: 2,
+      cpus: 1,
       staticGenerationMaxConcurrency: 4,
       optimizePackageImports: [
         'lucide-react',
@@ -60,12 +72,13 @@ export default function nextConfig(phase: string): NextConfig {
         'firebase/firestore',
         'firebase/auth',
         'firebase/storage',
+        '@radix-ui/react-dialog',
+        '@radix-ui/react-select',
+        '@radix-ui/react-dropdown-menu',
+        '@radix-ui/react-tabs',
       ],
     },
-    webpack: (config, { dev, isServer }) => {
-      if (!dev && config.cache && typeof config.cache === 'object' && config.cache.type === 'filesystem') {
-        config.cache.compression = 'gzip';
-      }
+    webpack: (config, { isServer }) => {
       if (isServer) {
         // Client Firebase SDK is never executed with gRPC on the server;
         // stubbing gRPC in webpack server bundles cuts ~3MB from every SSR page chunk and slashes trace time.

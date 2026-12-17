@@ -394,36 +394,60 @@ export default function CandidateProfilePage() {
             </div>
           </div>
 
-          {/* BIG & BOLD OFFICIAL REFER ID + AGENT ID SHOWCASE */}
+          {/* BIG & BOLD PERMANENT REFER ID + AGENT ID SHOWCASE */}
           <div className="rounded-3xl bg-gradient-to-r from-sky-50 via-indigo-50/90 to-emerald-50 border-2 border-indigo-300 p-5 sm:p-7 shadow-md flex flex-col lg:flex-row lg:items-center justify-between gap-6">
-            <div className="space-y-2 min-w-0">
-              <p className="text-xs font-black uppercase tracking-[0.2em] text-indigo-700">
-                Official Refer ID (रेफर आईडी)
-              </p>
-              {activeReferId ? (
-                <p className="text-3xl sm:text-4xl lg:text-5xl font-mono font-black tracking-[0.14em] text-slate-950 break-all select-all tabular-nums leading-tight">
-                  {activeReferId}
+            <div className="space-y-2.5 min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="text-xs font-black uppercase tracking-[0.2em] text-indigo-700">
+                  Permanent Official Refer ID &amp; Agent ID
                 </p>
+                {(Boolean(user?.phoneNumber) || Boolean(profile?.phoneVerified)) && (
+                  <span className="px-2.5 py-0.5 rounded-lg bg-emerald-100 text-emerald-800 border border-emerald-300 text-[10px] font-black uppercase">
+                    Mobile Verified ✓
+                  </span>
+                )}
+                {(Boolean(user?.emailVerified) || Boolean(profile?.emailVerified)) && (
+                  <span className="px-2.5 py-0.5 rounded-lg bg-sky-100 text-sky-800 border border-sky-300 text-[10px] font-black uppercase">
+                    Email Verified ✓
+                  </span>
+                )}
+              </div>
+
+              {activeReferId ? (
+                <div className="flex flex-wrap items-baseline gap-x-6 gap-y-2">
+                  <div>
+                    <p className="text-[10px] font-black uppercase tracking-widest text-slate-500">Refer ID</p>
+                    <p className="text-3xl sm:text-4xl font-mono font-black tracking-[0.12em] text-slate-950 break-all select-all tabular-nums leading-tight">
+                      {activeReferId}
+                    </p>
+                  </div>
+                  <div className="sm:pl-5 sm:border-l-2 border-indigo-200">
+                    <p className="text-[10px] font-black uppercase tracking-widest text-slate-500">Agent ID</p>
+                    <p className="text-xl sm:text-2xl font-mono font-black tracking-[0.1em] text-indigo-800 break-all select-all tabular-nums leading-tight">
+                      {activeAgentId || 'Auto-creating'}
+                    </p>
+                  </div>
+                </div>
               ) : (
                 <p className="text-xl font-black text-amber-700">
-                  No Refer ID yet — click &ldquo;Create Clean ID&rdquo; below
+                  Generating your permanent Agent ID &amp; Refer ID...
                 </p>
               )}
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs sm:text-sm font-bold text-slate-700 pt-1">
-                <span>
-                  Agent ID:{' '}
-                  <strong className="font-mono text-indigo-800 tabular-nums">
-                    {activeAgentId || 'Auto-creating'}
-                  </strong>
-                </span>
+
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-bold text-slate-700 pt-0.5">
                 {activeAgentId && (
                   <button
                     type="button"
                     onClick={() => handleCopy(activeAgentId, 'Agent ID', 'agent')}
-                    className="text-indigo-700 hover:text-indigo-900 underline font-extrabold"
+                    className="text-indigo-700 hover:text-indigo-900 underline font-extrabold cursor-pointer"
                   >
-                    {copiedKey === 'agent' ? 'Copied' : 'Copy Agent ID'}
+                    {copiedKey === 'agent' ? 'Agent ID Copied ✓' : 'Copy Agent ID'}
                   </button>
+                )}
+                {activeReferId && (
+                  <span className="inline-flex items-center gap-1 text-emerald-700 font-extrabold">
+                    <Lock className="h-3.5 w-3.5" /> Permanent &amp; Collision-Free
+                  </span>
                 )}
               </div>
             </div>
@@ -452,7 +476,7 @@ export default function CandidateProfilePage() {
                 onClick={handleShareReferId}
                 className="h-13 px-5 rounded-2xl bg-white hover:bg-sky-50 border-2 border-indigo-200 text-indigo-800 font-black text-sm whitespace-nowrap"
               >
-                <Share2 className="h-4 w-4 mr-2" /> Share ID
+                <Share2 className="h-4 w-4 mr-2" /> Share Referral Link
               </Button>
             </div>
           </div>
@@ -463,67 +487,76 @@ export default function CandidateProfilePage() {
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
         {/* LEFT COLUMN: ID CREATOR + ACCOUNT SUMMARY */}
         <div className="lg:col-span-4 space-y-6">
-          {/* Clean Refer ID Creator / Customizer */}
+          {/* Permanent Agent ID & Refer ID Card */}
           <Card className="box-3d-sky rounded-[28px] overflow-hidden">
             <CardHeader className="p-6 pb-3">
               <div className="flex items-center gap-3">
                 <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-sky-500 to-indigo-600 text-white flex items-center justify-center shadow-md shrink-0">
-                  <Wand2 className="h-5 w-5" />
+                  <Lock className="h-5 w-5" />
                 </div>
                 <div>
-                  <CardTitle className="text-lg font-black text-slate-900">Create / Customize ID</CardTitle>
+                  <CardTitle className="text-lg font-black text-slate-900">Permanent Agent IDs</CardTitle>
                   <CardDescription className="text-xs font-semibold text-slate-600">
-                    साफ और यूनिक Refer ID बनाएं (100% Unique)
+                    स्थायी और 100% यूनिक Agent ID एवं Refer ID
                   </CardDescription>
                 </div>
               </div>
             </CardHeader>
             <CardContent className="p-6 pt-3 space-y-4">
-              <div className="space-y-2">
-                <Label className="text-xs font-black text-slate-700">Custom Refer ID (अपनी पसंद का कोड)</Label>
-                <div className="flex gap-2">
-                  <Input
-                    value={customReferInput}
-                    onChange={(e) => {
-                      setReferError(null);
-                      setCustomReferInput(normalizeCustomReferId(e.target.value));
-                    }}
-                    placeholder="e.g. DG-RAHUL-2026"
-                    className="h-12 bg-white border-2 border-sky-200 rounded-xl font-mono font-black text-sm uppercase tracking-wider"
-                  />
+              {activeReferId && activeAgentId ? (
+                <>
+                  <div className="rounded-2xl bg-white border-2 border-sky-200 p-4 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-black uppercase text-slate-500">Agent ID</span>
+                      <span className="font-mono font-black text-sm text-indigo-800">{activeAgentId}</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 border-t border-slate-100 pt-2">
+                      <span className="text-[11px] font-black uppercase text-slate-500">Refer ID</span>
+                      <span className="font-mono font-black text-sm text-emerald-700">{activeReferId}</span>
+                    </div>
+                  </div>
+                  <p className="text-xs font-semibold text-slate-600 leading-relaxed">
+                    सुरक्षा और सही कमीशन ट्रैकिंग के लिए आपका Agent ID और Refer ID स्थायी रूप से लॉक रहता है।
+                  </p>
+                  <div className="flex flex-col gap-2">
+                    <Button
+                      type="button"
+                      onClick={() => handleCopy(activeReferId, 'Refer ID', 'refer')}
+                      className="w-full h-11 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-black text-xs"
+                    >
+                      <Copy className="h-4 w-4 mr-2" /> Copy Refer ID
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={handleShareReferId}
+                      className="w-full h-11 rounded-xl bg-white hover:bg-sky-50 border-2 border-indigo-200 text-indigo-800 font-black text-xs"
+                    >
+                      <Share2 className="h-4 w-4 mr-2" /> Share Referral Link
+                    </Button>
+                  </div>
+                </>
+              ) : (
+                <>
                   <Button
                     type="button"
-                    disabled={savingReferId || !customReferInput.trim()}
-                    onClick={() => handleCreateOrUpdateReferId(true)}
-                    className="h-12 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs shrink-0"
+                    disabled={savingReferId}
+                    onClick={() => handleCreateOrUpdateReferId(false)}
+                    className="w-full h-11 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-black text-xs"
                   >
-                    {savingReferId ? <Loader2 className="h-4 w-4 animate-spin" /> : 'Set ID'}
+                    {savingReferId ? (
+                      <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                    ) : (
+                      <Wand2 className="h-4 w-4 mr-2" />
+                    )}
+                    Generate Permanent Agent &amp; Refer ID
                   </Button>
-                </div>
-                <p className="text-[11px] font-semibold text-slate-600">
-                  4–24 अक्षर (A-Z, 0-9, -)। सेव करने से पहले सिस्टम चेक करता है कि यह ID किसी और के पास न हो।
-                </p>
-              </div>
-
-              <Button
-                type="button"
-                variant="outline"
-                disabled={savingReferId}
-                onClick={() => handleCreateOrUpdateReferId(false)}
-                className="w-full h-11 rounded-xl bg-white hover:bg-indigo-50 border-2 border-indigo-200 text-indigo-800 font-black text-xs"
-              >
-                {savingReferId ? (
-                  <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-                ) : (
-                  <RefreshCw className="h-4 w-4 mr-2" />
-                )}
-                Auto-Generate Clean Refer ID
-              </Button>
-
-              {referError && (
-                <p className="text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-3.5 py-2.5">
-                  {referError}
-                </p>
+                  {referError && (
+                    <p className="text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-3.5 py-2.5">
+                      {referError}
+                    </p>
+                  )}
+                </>
               )}
             </CardContent>
           </Card>

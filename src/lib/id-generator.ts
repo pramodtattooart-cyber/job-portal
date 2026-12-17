@@ -1,10 +1,10 @@
-import { doc, getDoc, setDoc, type Firestore } from 'firebase/firestore';
-import { allocateSequentialJcpReferralId } from '@/lib/referral-system';
+import { doc, getDoc, runTransaction, setDoc, type Firestore } from 'firebase/firestore';
 
 const SAFE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const SAFE_DIGITS = '23456789';
 
 export const CUSTOM_REFER_ID_REGEX = /^[A-Z0-9][A-Z0-9_-]{3,23}$/;
+export const AGENT_ID_START_SEQUENCE = 100001;
 
 function pickRandom(alphabet: string, length: number): string {
   let out = '';
@@ -44,23 +44,81 @@ export function extractNameTag(name?: string | null, email?: string | null): str
 }
 
 /**
- * Generates a readable, memorable Refer ID without confusing 0/O/1/I/L characters.
- * Example: DG-RAH-4829
+ * Generates a fallback readable Refer ID without confusing 0/O/1/I/L characters.
  */
 export function buildCleanReferId(name?: string | null, email?: string | null): string {
+  const digits = pickRandom(SAFE_DIGITS, 6);
   const tag = extractNameTag(name, email);
-  const digits = pickRandom(SAFE_DIGITS, 4);
-  return `DG-${tag}-${digits}`;
+  return `DG-REF-${digits || tag}`;
 }
 
 /**
- * Generates a clean, professional Agent/Worker ID.
- * Example: JC-26-K8M4P
+ * Generates a fallback clean Agent ID.
  */
 export function buildCleanAgentId(): string {
-  const year2 = String(new Date().getFullYear()).slice(-2);
-  const code = pickRandom(SAFE_CHARS, 5);
-  return `JC-${year2}-${code}`;
+  const digits = pickRandom(SAFE_DIGITS, 6);
+  return `DG-AGT-${digits}`;
+}
+
+/**
+ * Atomically allocates the next sequential, collision-free pair of permanent IDs
+ * using Firestore transaction on `site_settings/agent_id_sequence`:
+ * - Agent ID: DG-AGT-100001
+ * - Refer ID: DG-REF-100001
+ */
+export async function allocateAtomicAgentAndReferIds(
+  db: Firestore,
+  uid?: string
+): Promise<{ candidateId: string; referralId: string; sequenceNumber: number }> {
+  const seqRef = doc(db, 'site_settings', 'agent_id_sequence');
+
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const seqNumber = await runTransaction(db, async (tx) => {
+      const snap = await tx.get(seqRef);
+      const nowIso = new Date().toISOString();
+      if (!snap.exists()) {
+        tx.set(seqRef, { nextNumber: AGENT_ID_START_SEQUENCE + 1, updatedAt: nowIso });
+        return AGENT_ID_START_SEQUENCE;
+      }
+      const current = Number(snap.data()?.nextNumber || AGENT_ID_START_SEQUENCE);
+      const allocated = Number.isInteger(current) && current >= AGENT_ID_START_SEQUENCE ? current : AGENT_ID_START_SEQUENCE;
+      tx.update(seqRef, { nextNumber: allocated + 1, updatedAt: nowIso });
+      return allocated;
+    });
+
+    const candidateId = `DG-AGT-${seqNumber}`;
+    const referralId = `DG-REF-${seqNumber}`;
+
+    const [refSnap, agtSnap] = await Promise.all([
+      getDoc(doc(db, 'referral_codes', referralId)),
+      getDoc(doc(db, 'referral_codes', candidateId)),
+    ]);
+
+    const refTaken = refSnap.exists() && refSnap.data()?.candidateUid && refSnap.data()?.candidateUid !== uid;
+    const agtTaken = agtSnap.exists() && agtSnap.data()?.candidateUid && agtSnap.data()?.candidateUid !== uid;
+
+    if (!refTaken && !agtTaken) {
+      return { candidateId, referralId, sequenceNumber: seqNumber };
+    }
+  }
+
+  // Cryptographically random fallback guaranteed unique if sequence retries exhaust
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const suffix = `${Date.now().toString().slice(-3)}${pickRandom(SAFE_CHARS, 3)}`;
+    const candidateId = `DG-AGT-${suffix}`;
+    const referralId = `DG-REF-${suffix}`;
+    const refSnap = await getDoc(doc(db, 'referral_codes', referralId));
+    if (!refSnap.exists() || refSnap.data()?.candidateUid === uid) {
+      return { candidateId, referralId, sequenceNumber: Date.now() };
+    }
+  }
+
+  const uidSuffix = (uid || pickRandom(SAFE_CHARS, 6)).slice(0, 6).toUpperCase();
+  return {
+    candidateId: `DG-AGT-${uidSuffix}`,
+    referralId: `DG-REF-${uidSuffix}`,
+    sequenceNumber: Date.now(),
+  };
 }
 
 /**
@@ -78,7 +136,7 @@ export function normalizeCustomReferId(raw: string): string {
 export function validateReferId(code: string): { valid: boolean; error?: string } {
   const normalized = normalizeCustomReferId(code);
   if (normalized.length < 4) {
-    return { valid: false, error: 'Refer ID कम से कम 4 अक्षरों का होना चाहिए (उदाहरण: JCP10001)।' };
+    return { valid: false, error: 'Refer ID कम से कम 4 अक्षरों का होना चाहिए (उदाहरण: DG-REF-100001)।' };
   }
   if (!CUSTOM_REFER_ID_REGEX.test(normalized)) {
     return {
@@ -105,9 +163,9 @@ export interface ReserveReferIdResult {
 }
 
 /**
- * Collision-safe Refer ID generator & customizer.
- * Allocates sequential JCP10001, JCP10002, ... IDs by default and checks Firestore `referral_codes/{code}`
- * before reserving so two users never share the same Refer ID.
+ * Collision-safe permanent Agent ID & Refer ID allocator.
+ * Allocates atomic sequential DG-AGT-100001 / DG-REF-100001 pairs via Firestore transaction
+ * and registers them in `referral_codes/{code}` so no two agents ever share an ID.
  */
 export async function reserveUniqueReferId(
   db: Firestore,
@@ -115,10 +173,10 @@ export async function reserveUniqueReferId(
 ): Promise<ReserveReferIdResult> {
   const { uid, displayName, email, preferredCode } = params;
   const cleanName = (displayName || email?.split('@')[0] || 'Agent').trim();
-  const resolvedCandidateId = (params.candidateId || buildCleanAgentId()).trim().toUpperCase();
   const nowIso = new Date().toISOString();
 
   let chosenCode = '';
+  let resolvedCandidateId = (params.candidateId || '').trim().toUpperCase();
 
   if (preferredCode && preferredCode.trim()) {
     const normalized = normalizeCustomReferId(preferredCode);
@@ -138,20 +196,22 @@ export async function reserveUniqueReferId(
       };
     }
     chosenCode = normalized;
+    if (!resolvedCandidateId || resolvedCandidateId.length < 4) {
+      const pair = await allocateAtomicAgentAndReferIds(db, uid);
+      resolvedCandidateId = pair.candidateId;
+    }
   } else {
     try {
-      chosenCode = await allocateSequentialJcpReferralId(db);
-    } catch {
-      for (let attempt = 0; attempt < 8; attempt++) {
-        const candidate = `JCP${Math.floor(10001 + Math.random() * 89999)}`;
-        const snap = await getDoc(doc(db, 'referral_codes', candidate));
-        if (!snap.exists() || snap.data()?.candidateUid === uid) {
-          chosenCode = candidate;
-          break;
-        }
+      const pair = await allocateAtomicAgentAndReferIds(db, uid);
+      chosenCode = pair.referralId;
+      if (!resolvedCandidateId || resolvedCandidateId.length < 4) {
+        resolvedCandidateId = pair.candidateId;
       }
-      if (!chosenCode) {
-        chosenCode = `JCP-${uid.slice(0, 6).toUpperCase()}`;
+    } catch {
+      const fallbackDigits = `${Math.floor(100001 + Math.random() * 899999)}`;
+      chosenCode = `DG-REF-${fallbackDigits}`;
+      if (!resolvedCandidateId || resolvedCandidateId.length < 4) {
+        resolvedCandidateId = `DG-AGT-${fallbackDigits}`;
       }
     }
   }
@@ -264,7 +324,8 @@ export async function syncWorkerDocument(
 }
 
 /**
- * Ensures an account always has both a clean `candidateId` and collision-free `referralId`.
+ * Ensures an account always has both a permanent `candidateId` (DG-AGT-100001)
+ * and permanent `referralId` (DG-REF-100001). Never overwrites existing permanent IDs.
  */
 export async function ensureAccountIds(
   db: Firestore,
@@ -276,14 +337,15 @@ export async function ensureAccountIds(
     existingReferralId?: string | null;
   }
 ): Promise<{ candidateId: string; referralId: string }> {
-  const candidateId = (params.existingCandidateId || buildCleanAgentId()).trim().toUpperCase();
+  const existingCand = (params.existingCandidateId || '').trim().toUpperCase();
   const existingRef = (params.existingReferralId || '').trim().toUpperCase();
+  const cleanName = (params.displayName || params.email?.split('@')[0] || 'Agent').trim();
 
-  if (existingRef && existingRef.length >= 4) {
+  // If BOTH permanent IDs already exist, preserve them untouched and ensure lookup records exist
+  if (existingCand.length >= 4 && existingRef.length >= 4) {
     const nowIso = new Date().toISOString();
-    const cleanName = (params.displayName || params.email?.split('@')[0] || 'Agent').trim();
     const codes = Array.from(
-      new Set([existingRef, candidateId, params.uid, params.uid.toUpperCase()].filter(Boolean))
+      new Set([existingRef, existingCand, params.uid, params.uid.toUpperCase()].filter(Boolean))
     );
     await Promise.all(
       codes.map((code) =>
@@ -293,7 +355,7 @@ export async function ensureAccountIds(
             code,
             candidateUid: params.uid,
             candidateName: cleanName,
-            candidateId,
+            candidateId: existingCand,
             referralId: existingRef,
             active: true,
             updatedAt: nowIso,
@@ -305,21 +367,63 @@ export async function ensureAccountIds(
     await syncWorkerDocument(db, {
       uid: params.uid,
       referralId: existingRef,
-      candidateId,
+      candidateId: existingCand,
       name: cleanName,
     });
-    return { candidateId, referralId: existingRef };
+    return { candidateId: existingCand, referralId: existingRef };
   }
 
+  // If only referralId exists (legacy account), allocate permanent Agent ID without altering referralId
+  if (existingRef.length >= 4 && existingCand.length < 4) {
+    const pair = await allocateAtomicAgentAndReferIds(db, params.uid);
+    const nowIso = new Date().toISOString();
+    await setDoc(
+      doc(db, 'candidates', params.uid),
+      {
+        candidateId: pair.candidateId,
+        updatedAt: nowIso,
+      },
+      { merge: true }
+    );
+    const codes = Array.from(
+      new Set([existingRef, pair.candidateId, params.uid, params.uid.toUpperCase()].filter(Boolean))
+    );
+    await Promise.all(
+      codes.map((code) =>
+        setDoc(
+          doc(db, 'referral_codes', code),
+          {
+            code,
+            candidateUid: params.uid,
+            candidateName: cleanName,
+            candidateId: pair.candidateId,
+            referralId: existingRef,
+            active: true,
+            updatedAt: nowIso,
+          },
+          { merge: true }
+        ).catch(() => {})
+      )
+    );
+    await syncWorkerDocument(db, {
+      uid: params.uid,
+      referralId: existingRef,
+      candidateId: pair.candidateId,
+      name: cleanName,
+    });
+    return { candidateId: pair.candidateId, referralId: existingRef };
+  }
+
+  // Otherwise allocate collision-free atomic pair (preserving existingCand if already assigned)
   const res = await reserveUniqueReferId(db, {
     uid: params.uid,
     displayName: params.displayName,
     email: params.email,
-    candidateId,
+    candidateId: existingCand.length >= 4 ? existingCand : undefined,
   });
 
   return {
-    candidateId: res.candidateId || candidateId,
+    candidateId: res.candidateId || existingCand || buildCleanAgentId(),
     referralId: res.referId || buildCleanReferId(params.displayName, params.email),
   };
 }

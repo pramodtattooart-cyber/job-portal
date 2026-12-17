@@ -2,9 +2,10 @@
 
 import Link from 'next/link';
 import { useMemo } from 'react';
-import { PhoneCall, Mail, FileText, ShieldCheck, Headphones } from 'lucide-react';
-import { doc } from 'firebase/firestore';
-import { useDoc, useFirestore } from '@/firebase';
+import { PhoneCall, Mail, FileText, ShieldCheck, Headphones, Scale } from 'lucide-react';
+import { collection, doc, query, where } from 'firebase/firestore';
+import { useCollection, useDoc, useFirestore } from '@/firebase';
+import { mergeLegalPolicies, getPolicyPublicHref } from '@/lib/legal-policies';
 
 export interface SiteSupportConfig {
   supportPhone?: string;
@@ -20,6 +21,20 @@ export function ContactSupportStrip({ compact = false }: { compact?: boolean }) 
     [db]
   );
   const { data: supportConfig } = useDoc<SiteSupportConfig>(settingsRef);
+
+  const policiesQuery = useMemo(
+    () => (db ? query(collection(db, 'legal_policies'), where('status', '==', 'Published')) : null),
+    [db]
+  );
+  const { data: livePolicies } = useCollection<any>(policiesQuery);
+
+  const footerPolicies = useMemo(
+    () =>
+      mergeLegalPolicies(livePolicies || []).filter(
+        (p) => p.status === 'Published' && p.showInFooter !== false
+      ),
+    [livePolicies]
+  );
 
   const phone = (supportConfig?.supportPhone || '').trim();
   const email = (supportConfig?.supportEmail || '').trim();
@@ -183,6 +198,35 @@ export function ContactSupportStrip({ compact = false }: { compact?: boolean }) 
             </div>
           </div>
         </div>
+
+        {/* Dynamic Auto-Synced Legal & Policy Footer Links (Public Website & All Dashboards) */}
+        {footerPolicies.length > 0 && (
+          <div className="pt-3 border-t border-sky-200/70 dark:border-slate-700/70 space-y-2">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <p className="text-[10px] font-black uppercase tracking-widest text-slate-600 dark:text-slate-400 inline-flex items-center gap-1.5">
+                <Scale className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                Official Legal &amp; Platform Policies
+              </p>
+              <Link
+                href="/policies"
+                className="text-[10px] font-black uppercase tracking-wider text-indigo-700 dark:text-indigo-300 hover:underline"
+              >
+                View All Policies →
+              </Link>
+            </div>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+              {footerPolicies.map((policy) => (
+                <Link
+                  key={policy.id}
+                  href={getPolicyPublicHref(policy)}
+                  className="text-[11px] font-bold text-slate-700 dark:text-slate-300 hover:text-indigo-700 dark:hover:text-indigo-300 hover:underline transition-colors"
+                >
+                  {policy.title}
+                </Link>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

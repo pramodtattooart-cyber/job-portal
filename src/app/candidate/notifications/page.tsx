@@ -17,7 +17,8 @@ import {
   Clock,
   Sparkles,
   ShieldCheck,
-  AlertCircle
+  AlertCircle,
+  Trophy
 } from 'lucide-react';
 import { useUser, useFirestore, useCollection } from '@/firebase';
 import { collection, query, where, doc, updateDoc, deleteDoc } from 'firebase/firestore';
@@ -103,10 +104,12 @@ export default function NotificationsPage() {
                       <div className="flex items-center gap-8 flex-1">
                          <div className={cn(
                              "h-16 w-16 rounded-[22px] flex items-center justify-center shadow-lg transition-transform group-hover:rotate-12",
+                             alert.type === 'award' ? "bg-amber-100 text-amber-600" :
                              alert.type === 'commission' ? "bg-emerald-100 text-emerald-600" :
                              alert.type === 'verification' ? "bg-blue-100 text-blue-600" : "bg-indigo-100 text-indigo-600"
                          )}>
-                            {alert.type === 'commission' ? <Zap className="h-8 w-8" /> : 
+                            {alert.type === 'award' ? <Trophy className="h-8 w-8" /> :
+                             alert.type === 'commission' ? <Zap className="h-8 w-8" /> : 
                              alert.type === 'verification' ? <ShieldCheck className="h-8 w-8" /> : <Bell className="h-8 w-8" />}
                          </div>
                          <div className="space-y-1 flex-1">

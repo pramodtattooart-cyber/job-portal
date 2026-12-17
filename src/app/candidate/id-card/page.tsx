@@ -1,10 +1,12 @@
 'use client';
 
 import { useState, useEffect, useRef, useMemo } from 'react';
-import { useUser, useFirestore, useDoc } from '@/firebase';
-import { doc } from 'firebase/firestore';
+import { useUser, useFirestore, useStorage, useDoc } from '@/firebase';
+import { doc, setDoc } from 'firebase/firestore';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
 import {
   Download,
   ShieldCheck,
@@ -17,12 +19,19 @@ import {
   RefreshCw,
   Layout,
   Smartphone,
+  Camera,
+  Pencil,
+  Save,
+  X,
+  RotateCcw,
+  UserCheck,
 } from 'lucide-react';
 import { useToast } from '@/hooks/use-toast';
 import { QRCodeSVG } from 'qrcode.react';
 import { cn } from '@/lib/utils';
 import { format, differenceInYears } from 'date-fns';
 import { reserveUniqueReferId } from '@/lib/id-generator';
+import { uploadMediaFile } from '@/lib/upload-media';
 
 const THEMES = [
   {
@@ -72,8 +81,10 @@ function getInitials(name?: string, email?: string): string {
 export default function ProfessionalIdPage() {
   const { user } = useUser();
   const db = useFirestore();
+  const storage = useStorage();
   const { toast } = useToast();
   const idCardRef = useRef<HTMLDivElement>(null);
+  const photoInputRef = useRef<HTMLInputElement>(null);
 
   const profileRef = useMemo(() => (db && user ? doc(db, 'candidates', user.uid) : null), [db, user]);
   const { data: profile, loading } = useDoc<any>(profileRef);
@@ -84,15 +95,163 @@ export default function ProfessionalIdPage() {
   const [copied, setCopied] = useState(false);
   const [generating, setGenerating] = useState(false);
 
+  // ID Card photo & name editing states
+  const [uploadingPhoto, setUploadingPhoto] = useState(false);
+  const [resettingPhoto, setResettingPhoto] = useState(false);
+  const [syncProfilePhoto, setSyncProfilePhoto] = useState(false);
+  const [isEditingName, setIsEditingName] = useState(false);
+  const [editedName, setEditedName] = useState('');
+  const [syncProfileName, setSyncProfileName] = useState(true);
+  const [savingName, setSavingName] = useState(false);
+
   useEffect(() => {
     setIsClient(true);
   }, []);
 
-  const displayName = profile?.name || user?.displayName || user?.email?.split('@')[0] || 'Partner';
+  const savedDisplayName =
+    profile?.idCardName?.trim() ||
+    profile?.name?.trim() ||
+    user?.displayName?.trim() ||
+    user?.email?.split('@')[0] ||
+    'Partner';
+
+  useEffect(() => {
+    if (!isEditingName) {
+      setEditedName(savedDisplayName);
+    }
+  }, [savedDisplayName, isEditingName]);
+
+  const displayName = isEditingName && editedName.trim() ? editedName.trim() : savedDisplayName;
   const agentId = profile?.candidateId ? String(profile.candidateId).trim().toUpperCase() : '';
   const referId = profile?.referralId
     ? String(profile.referralId).trim().toUpperCase()
     : agentId;
+
+  const hasCustomIdPhoto = Boolean(profile?.idCardPhotoUrl);
+  const profileFallbackPhoto = profile?.selfieUrl || user?.photoURL || '';
+  const avatarSrc = profile?.idCardPhotoUrl || profileFallbackPhoto;
+
+  const handleIdPhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !user || !db) return;
+
+    setUploadingPhoto(true);
+    try {
+      const downloadUrl = await uploadMediaFile(
+        storage,
+        `profiles/${user.uid}/id-card-photo.jpg`,
+        file,
+        { maxDimension: 640, quality: 0.82 }
+      );
+      const nowIso = new Date().toISOString();
+      const payload: Record<string, string> = {
+        idCardPhotoUrl: downloadUrl,
+        updatedAt: nowIso,
+      };
+      if (syncProfilePhoto) {
+        payload.selfieUrl = downloadUrl;
+      }
+      await setDoc(doc(db, 'candidates', user.uid), payload, { merge: true });
+      toast({
+        title: 'ID फोटो अपडेट हो गई!',
+        description: syncProfilePhoto
+          ? 'नई फोटो आपके ID कार्ड और प्रोफाइल दोनों पर लग गई है।'
+          : 'नई फोटो आपके ID कार्ड पर सफलतापूर्वक लग गई है।',
+      });
+    } catch (err) {
+      console.error('ID Card photo upload error:', err);
+      toast({
+        title: 'फोटो अपलोड नहीं हो सकी',
+        description: err instanceof Error ? err.message : 'कृपया दूसरी साफ फोटो चुनें और दोबारा प्रयास करें।',
+        variant: 'destructive',
+      });
+    } finally {
+      setUploadingPhoto(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleResetToProfilePhoto = async () => {
+    if (!user || !db) return;
+    setResettingPhoto(true);
+    try {
+      await setDoc(
+        doc(db, 'candidates', user.uid),
+        {
+          idCardPhotoUrl: '',
+          updatedAt: new Date().toISOString(),
+        },
+        { merge: true }
+      );
+      toast({
+        title: 'प्रोफाइल फोटो वापस लग गई',
+        description: 'अब ID कार्ड पर आपकी प्रोफाइल फोटो दिखाई देगी।',
+      });
+    } catch (err) {
+      console.error('Reset ID photo error:', err);
+      toast({
+        title: 'अपडेट विफल रहा',
+        description: 'कृपया दोबारा प्रयास करें।',
+        variant: 'destructive',
+      });
+    } finally {
+      setResettingPhoto(false);
+    }
+  };
+
+  const handleSaveName = async () => {
+    if (!user || !db) return;
+    const cleanName = editedName.trim().slice(0, 120);
+    if (!cleanName) {
+      toast({
+        title: 'नाम दर्ज करें',
+        description: 'कृपया ID कार्ड के लिए अपना सही नाम लिखें।',
+        variant: 'destructive',
+      });
+      return;
+    }
+
+    setSavingName(true);
+    try {
+      const nowIso = new Date().toISOString();
+      const payload: Record<string, string> = {
+        idCardName: cleanName,
+        updatedAt: nowIso,
+      };
+      if (syncProfileName) {
+        payload.name = cleanName;
+      }
+      await setDoc(doc(db, 'candidates', user.uid), payload, { merge: true });
+
+      if (syncProfileName && referId) {
+        await setDoc(
+          doc(db, 'referral_codes', referId),
+          {
+            candidateName: cleanName,
+            updatedAt: nowIso,
+          },
+          { merge: true }
+        ).catch(() => {});
+      }
+
+      setIsEditingName(false);
+      toast({
+        title: 'नाम अपडेट हो गया!',
+        description: syncProfileName
+          ? `आपका नाम "${cleanName}" ID कार्ड और प्रोफाइल दोनों में सेव हो गया है।`
+          : `ID कार्ड का नाम "${cleanName}" सफलतापूर्वक सेव हो गया है।`,
+      });
+    } catch (err) {
+      console.error('Save ID card name error:', err);
+      toast({
+        title: 'नाम सेव नहीं हो सका',
+        description: 'कृपया दोबारा प्रयास करें।',
+        variant: 'destructive',
+      });
+    } finally {
+      setSavingName(false);
+    }
+  };
 
   const copyReferral = () => {
     if (!referId) return;
@@ -170,7 +329,6 @@ export default function ProfessionalIdPage() {
   }
 
   const age = calculateAge(profile?.dob);
-  const avatarSrc = profile?.selfieUrl || user?.photoURL || '';
   const initials = getInitials(displayName, user?.email || undefined);
   const joinedLabel = profile?.createdAt
     ? (() => {
@@ -184,6 +342,15 @@ export default function ProfessionalIdPage() {
 
   return (
     <div className="space-y-8 pb-20 max-w-7xl mx-auto print:p-0">
+      {/* Shared hidden photo input for both on-card Camera button and control panel button */}
+      <input
+        type="file"
+        ref={photoInputRef}
+        className="hidden"
+        accept="image/*"
+        onChange={handleIdPhotoUpload}
+      />
+
       <header className="flex flex-col md:flex-row md:items-end justify-between gap-6 print:hidden">
         <div className="space-y-1.5">
           <p className="text-xs font-black uppercase tracking-[0.2em] text-indigo-700">
@@ -193,7 +360,7 @@ export default function ProfessionalIdPage() {
             Digital ID Card &amp; Refer ID
           </h1>
           <p className="text-slate-600 font-semibold text-sm sm:text-base">
-            आपका वेरिफाइड एजेंट आईडी कार्ड और साफ-सुथरा Refer ID।
+            अपने ID कार्ड की फोटो और नाम यहीं से बदलें, एडिट करें और प्रिंट करें।
           </p>
         </div>
         <div className="flex flex-wrap gap-3">
@@ -220,6 +387,185 @@ export default function ProfessionalIdPage() {
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
         {/* Controls Column */}
         <div className="lg:col-span-4 space-y-6 print:hidden">
+          {/* Edit ID Card Photo & Name Card */}
+          <Card className="box-3d-sky rounded-[28px] bg-white p-6 space-y-5">
+            <div className="flex items-center gap-2.5">
+              <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-sky-500 to-indigo-600 text-white flex items-center justify-center shadow-md shrink-0">
+                <UserCheck className="h-5 w-5" />
+              </div>
+              <div>
+                <h2 className="text-base font-black text-slate-900 leading-tight">
+                  Edit ID Photo &amp; Name
+                </h2>
+                <p className="text-xs font-semibold text-slate-600">
+                  ID कार्ड की फोटो और नाम बदलें
+                </p>
+              </div>
+            </div>
+
+            {/* ID Photo Upload / Change Section */}
+            <div className="p-4 rounded-2xl bg-white border-2 border-sky-200 space-y-3">
+              <div className="flex items-center gap-3.5">
+                <div className="h-16 w-16 rounded-2xl overflow-hidden border-2 border-indigo-200 bg-gradient-to-br from-sky-500 to-indigo-600 text-white font-black text-lg flex items-center justify-center shrink-0 shadow-sm">
+                  {avatarSrc ? (
+                    <img
+                      src={avatarSrc}
+                      alt={displayName}
+                      referrerPolicy="no-referrer"
+                      className="h-full w-full object-cover"
+                    />
+                  ) : (
+                    initials
+                  )}
+                </div>
+                <div className="min-w-0 flex-1 space-y-1">
+                  <p className="text-xs font-black text-slate-900">ID Card Photo (आईडी फोटो)</p>
+                  <span
+                    className={cn(
+                      'inline-block px-2 py-0.5 rounded-md text-[10px] font-black',
+                      hasCustomIdPhoto
+                        ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                        : 'bg-sky-100 text-sky-800 border border-sky-200'
+                    )}
+                  >
+                    {hasCustomIdPhoto ? 'Custom ID Photo Active' : profileFallbackPhoto ? 'Using Profile Photo' : 'No Photo Yet'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  type="button"
+                  disabled={uploadingPhoto}
+                  onClick={() => photoInputRef.current?.click()}
+                  className="flex-1 h-10 rounded-xl bg-gradient-to-r from-indigo-600 to-sky-600 hover:from-indigo-700 hover:to-sky-700 text-white font-black text-xs shadow-sm"
+                >
+                  {uploadingPhoto ? (
+                    <>
+                      <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> Uploading...
+                    </>
+                  ) : (
+                    <>
+                      <Camera className="mr-1.5 h-4 w-4" /> {avatarSrc ? 'Change ID Photo' : 'Add ID Photo'}
+                    </>
+                  )}
+                </Button>
+
+                {hasCustomIdPhoto && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={resettingPhoto}
+                    onClick={handleResetToProfilePhoto}
+                    title="Reset back to Profile photo"
+                    className="h-10 px-3 rounded-xl border-2 border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 font-bold text-xs"
+                  >
+                    {resettingPhoto ? <Loader2 className="h-4 w-4 animate-spin" /> : <RotateCcw className="h-4 w-4" />}
+                  </Button>
+                )}
+              </div>
+
+              <label className="flex items-center gap-2 text-[11px] font-bold text-slate-600 cursor-pointer select-none pt-0.5">
+                <input
+                  type="checkbox"
+                  checked={syncProfilePhoto}
+                  onChange={(e) => setSyncProfilePhoto(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                />
+                <span>प्रोफाइल फोटो भी साथ में बदलें (Also update Profile photo)</span>
+              </label>
+            </div>
+
+            {/* ID Name Edit Section */}
+            <div className="p-4 rounded-2xl bg-white border-2 border-sky-200 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <Label htmlFor="id-card-name-input" className="text-xs font-black text-slate-900">
+                  ID Card Name (आईडी पर नाम)
+                </Label>
+                {!isEditingName && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditedName(savedDisplayName);
+                      setIsEditingName(true);
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] font-black text-indigo-700 hover:text-indigo-900 cursor-pointer"
+                  >
+                    <Pencil className="h-3.5 w-3.5" /> Edit Name
+                  </button>
+                )}
+              </div>
+
+              {isEditingName ? (
+                <div className="space-y-2.5">
+                  <Input
+                    id="id-card-name-input"
+                    value={editedName}
+                    onChange={(e) => setEditedName(e.target.value)}
+                    placeholder="Enter name for ID card"
+                    maxLength={120}
+                    className="h-11 rounded-xl border-2 border-indigo-300 bg-sky-50/40 font-bold text-slate-900"
+                  />
+                  <label className="flex items-center gap-2 text-[11px] font-bold text-slate-600 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={syncProfileName}
+                      onChange={(e) => setSyncProfileName(e.target.checked)}
+                      className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                    />
+                    <span>प्रोफाइल का नाम भी बदलें (Also update Profile name)</span>
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <Button
+                      type="button"
+                      disabled={savingName}
+                      onClick={handleSaveName}
+                      className="h-10 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs"
+                    >
+                      {savingName ? (
+                        <>
+                          <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> Saving...
+                        </>
+                      ) : (
+                        <>
+                          <Save className="mr-1.5 h-4 w-4" /> Save Name
+                        </>
+                      )}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      disabled={savingName}
+                      onClick={() => {
+                        setEditedName(savedDisplayName);
+                        setIsEditingName(false);
+                      }}
+                      className="h-10 rounded-xl border-2 border-slate-200 font-bold text-xs text-slate-700"
+                    >
+                      <X className="mr-1 h-4 w-4" /> Cancel
+                    </Button>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200">
+                  <span className="text-sm font-black text-slate-900 truncate">{savedDisplayName}</span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setEditedName(savedDisplayName);
+                      setIsEditingName(true);
+                    }}
+                    className="h-8 px-3 rounded-lg border-indigo-200 text-indigo-700 hover:bg-indigo-50 font-black text-[11px] shrink-0"
+                  >
+                    <Pencil className="h-3 w-3 mr-1" /> बदलें
+                  </Button>
+                </div>
+              )}
+            </div>
+          </Card>
+
           <Card className="box-3d-global rounded-[28px] bg-white p-6 space-y-6">
             {/* Theme Selector */}
             <div className="space-y-3">
@@ -352,11 +698,11 @@ export default function ProfessionalIdPage() {
                 layout === 'landscape' ? 'grid sm:grid-cols-12 gap-6 items-center' : 'space-y-6 text-center'
               )}
             >
-              {/* Avatar + Name */}
+              {/* Avatar + Name (with quick on-card Edit Photo & Edit Name controls hidden in print) */}
               <div className={cn(layout === 'landscape' ? 'sm:col-span-5 text-center space-y-3' : 'space-y-4')}>
-                <div className="relative inline-block mx-auto">
+                <div className="relative inline-block mx-auto group">
                   <div className={cn('p-1.5 rounded-[28px] border-2 shadow-lg bg-white', activeTheme.softBg)}>
-                    <div className="h-28 w-28 sm:h-32 sm:w-32 rounded-[22px] overflow-hidden flex items-center justify-center bg-gradient-to-br from-sky-500 to-indigo-600 text-white text-3xl font-black">
+                    <div className="relative h-28 w-28 sm:h-32 sm:w-32 rounded-[22px] overflow-hidden flex items-center justify-center bg-gradient-to-br from-sky-500 to-indigo-600 text-white text-3xl font-black">
                       {avatarSrc ? (
                         <img
                           src={avatarSrc}
@@ -367,17 +713,49 @@ export default function ProfessionalIdPage() {
                       ) : (
                         initials
                       )}
+                      {uploadingPhoto && (
+                        <div className="absolute inset-0 bg-slate-900/60 flex items-center justify-center">
+                          <Loader2 className="h-7 w-7 animate-spin text-white" />
+                        </div>
+                      )}
                     </div>
                   </div>
+                  {/* Verified Badge */}
                   <div className="absolute -bottom-2 -right-2 bg-emerald-500 p-2 rounded-xl border-4 border-white shadow-md text-white">
                     <ShieldCheck className="h-5 w-5" />
                   </div>
+                  {/* Direct On-Card Add / Change Photo Button (hidden on print) */}
+                  <button
+                    type="button"
+                    disabled={uploadingPhoto}
+                    onClick={() => photoInputRef.current?.click()}
+                    title="Add or Change ID Photo"
+                    aria-label="Add or Change ID Photo"
+                    className="print:hidden absolute -top-2 -right-2 h-9 w-9 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white border-2 border-white shadow-lg flex items-center justify-center transition-transform active:scale-95 cursor-pointer"
+                  >
+                    {uploadingPhoto ? <Loader2 className="h-4 w-4 animate-spin" /> : <Camera className="h-4 w-4" />}
+                  </button>
                 </div>
 
                 <div>
-                  <h3 className="text-2xl sm:text-3xl font-black text-slate-900 tracking-tight leading-tight">
-                    {displayName}
-                  </h3>
+                  <div className="inline-flex items-center justify-center gap-2 max-w-full">
+                    <h3 className="text-2xl sm:text-3xl font-black text-slate-900 tracking-tight leading-tight break-words">
+                      {displayName}
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditedName(savedDisplayName);
+                        setIsEditingName(true);
+                        setTimeout(() => document.getElementById('id-card-name-input')?.focus(), 50);
+                      }}
+                      title="Edit Name on ID Card"
+                      aria-label="Edit Name on ID Card"
+                      className="print:hidden h-8 w-8 rounded-lg bg-sky-100 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 flex items-center justify-center shrink-0 transition cursor-pointer"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                   <p className={cn('text-sm font-mono font-black tracking-wider mt-1 tabular-nums', activeTheme.accent)}>
                     Agent ID: {agentId || 'PENDING'}
                   </p>

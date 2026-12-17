@@ -28,6 +28,7 @@ import type { Job } from '@/lib/types';
 import Image from 'next/image';
 import Link from 'next/link';
 import { getStoredPendingReferralCode } from '@/lib/referral-system';
+import { UserProfileButton } from '@/components/UserProfileButton';
 
 const CARD_THEMES = [
   'box-3d-sky',
@@ -95,14 +96,19 @@ function JobDetailsContent() {
                 किसी भी प्रकाशित जॉब पर क्लिक करें और बड़ा, साफ Full-Screen Job Application Form भरें (User, Agent और Vendor सभी के लिए)।
               </p>
             </div>
-            <div className="w-full lg:w-96 relative">
-              <Search className="h-5 w-5 text-sky-600 absolute left-4 top-1/2 -translate-y-1/2" />
-              <Input
-                value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
-                placeholder="Search job title, city, company..."
-                className="h-14 pl-12 pr-4 rounded-2xl input-3d-light text-base font-bold"
-              />
+            <div className="w-full lg:w-auto flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+              <div className="w-full lg:w-80 relative">
+                <Search className="h-5 w-5 text-sky-600 absolute left-4 top-1/2 -translate-y-1/2" />
+                <Input
+                  value={searchTerm}
+                  onChange={(e) => setSearchTerm(e.target.value)}
+                  placeholder="Search job title, city, company..."
+                  className="h-14 pl-12 pr-4 rounded-2xl input-3d-light text-base font-bold"
+                />
+              </div>
+              <div className="flex justify-end shrink-0">
+                <UserProfileButton />
+              </div>
             </div>
           </div>
 
@@ -238,23 +244,26 @@ function JobDetailsContent() {
           <div className="grid grid-cols-1 lg:grid-cols-12">
             <div className="lg:col-span-7 p-6 sm:p-10 lg:p-12 space-y-6 flex flex-col justify-between">
               <div className="space-y-4">
-                <div className="flex flex-wrap items-center gap-3">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    onClick={() => router.push('/apply')}
-                    className="h-9 px-4 rounded-xl bg-white border-2 border-sky-200 text-sky-800 font-black uppercase text-[11px]"
-                  >
-                    <ArrowLeft className="h-4 w-4 mr-1.5" /> All Jobs
-                  </Button>
-                  <Badge className="bg-emerald-600 text-white border-2 border-white font-black px-4 py-1 rounded-full uppercase text-[10px] tracking-widest shadow-sm">
-                    LIVE OPPORTUNITY
-                  </Badge>
-                  {job.companyName && (
-                    <Badge className="bg-white text-indigo-700 border-2 border-indigo-200 font-black px-3.5 py-1 rounded-full uppercase text-[10px]">
-                      {job.companyName}
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={() => router.push('/apply')}
+                      className="h-9 px-4 rounded-xl bg-white border-2 border-sky-200 text-sky-800 font-black uppercase text-[11px]"
+                    >
+                      <ArrowLeft className="h-4 w-4 mr-1.5" /> All Jobs
+                    </Button>
+                    <Badge className="bg-emerald-600 text-white border-2 border-white font-black px-4 py-1 rounded-full uppercase text-[10px] tracking-widest shadow-sm">
+                      LIVE OPPORTUNITY
                     </Badge>
-                  )}
+                    {job.companyName && (
+                      <Badge className="bg-white text-indigo-700 border-2 border-indigo-200 font-black px-3.5 py-1 rounded-full uppercase text-[10px]">
+                        {job.companyName}
+                      </Badge>
+                    )}
+                  </div>
+                  <UserProfileButton compact />
                 </div>
 
                 <div className="flex items-center gap-4">

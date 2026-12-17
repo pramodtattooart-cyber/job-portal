@@ -15,6 +15,7 @@ import { useUser, useFirestore, useDoc, useCollection } from '@/firebase';
 import { doc, collection, query, where, limit } from 'firebase/firestore';
 import { ResponsiveContainer, AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip } from 'recharts';
 import { cn } from '@/lib/utils';
+import { MyMedalsSection } from '@/components/awards/MyMedalsSection';
 
 function parseDateMs(value: any): number {
   if (!value) return 0;
@@ -211,6 +212,8 @@ export default function PerformancePage() {
           </ResponsiveContainer>
         </CardContent>
       </Card>
+
+      <MyMedalsSection profileOverride={profile} vendorsOverride={vendors || []} />
     </div>
   );
 }

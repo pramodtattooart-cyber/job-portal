@@ -18,6 +18,8 @@ import {
   CheckCircle2,
 } from 'lucide-react';
 import { format } from 'date-fns';
+import { LegalPolicyRecord } from '@/lib/legal-policies';
+import { RichPolicyRenderer } from '@/components/legal/RichPolicyRenderer';
 
 export interface LivePolicyDoc {
   terms?: string;
@@ -33,6 +35,7 @@ type PolicyType = 'terms' | 'privacy' | 'returns';
 const POLICY_META: Record<
   PolicyType,
   {
+    legalId: string;
     title: string;
     hindiTitle: string;
     subtitle: string;
@@ -44,6 +47,7 @@ const POLICY_META: Record<
   }
 > = {
   terms: {
+    legalId: 'terms',
     title: 'Terms & Conditions',
     hindiTitle: 'नियम एवं शर्तें',
     subtitle: 'Official Platform Agreement, User Conduct & Payout Terms',
@@ -55,6 +59,7 @@ const POLICY_META: Record<
       '1. Platform Usage\nBy registering on JobConnect Pro AI / Dukaango, users, agents, and vendors agree to provide accurate identity and KYC information.\n\n2. Recruitment & Training\nAll field agents and candidates must complete KYC verification and assigned training modules before payout activation.\n\n3. Commission & Payouts\nCommissions are credited upon verified vendor onboarding or task approval and paid according to platform withdrawal rules set by the Administrator.',
   },
   privacy: {
+    legalId: 'privacy',
     title: 'Privacy Policy',
     hindiTitle: 'प्राइवेसी पॉलिसी',
     subtitle: 'Data Protection, KYC Security & Cloud Storage Standards',
@@ -66,6 +71,7 @@ const POLICY_META: Record<
       '1. Data Collection\nWe collect only essential profile, contact, and KYC verification details required for recruitment, vendor onboarding, and payouts.\n\n2. Secure Cloud Storage\nAll documents and records are stored securely on Google Cloud / Firebase with strict role-based access control. Private KYC documents are never made public.\n\n3. User Control\nYou can view and update your own profile information anytime through your dashboard or request assistance via the Help Center.',
   },
   returns: {
+    legalId: 'return',
     title: 'Return & Refund Policy',
     hindiTitle: 'रिटर्न एवं रिफंड पॉलिसी',
     subtitle: 'Training Fee, Subscription & Dispute Resolution Protocol',
@@ -128,21 +134,31 @@ function renderSafePolicyBlocks(rawText: string) {
 
 export function PolicyDocumentView({ type }: { type: PolicyType }) {
   const db = useFirestore();
-  const policyRef = useMemo(() => (db ? doc(db, 'site_settings', 'policies') : null), [db]);
-  const { data: livePolicies, loading } = useDoc<LivePolicyDoc>(policyRef);
-
   const meta = POLICY_META[type];
+
+  const legalDocRef = useMemo(
+    () => (db ? doc(db, 'legal_policies', meta.legalId) : null),
+    [db, meta.legalId]
+  );
+  const { data: liveLegalDoc, loading: legalLoading } = useDoc<LegalPolicyRecord>(legalDocRef);
+
+  const policyRef = useMemo(() => (db ? doc(db, 'site_settings', 'policies') : null), [db]);
+  const { data: livePolicies, loading: legacyLoading } = useDoc<LivePolicyDoc>(policyRef);
+
+  const loading = legalLoading && legacyLoading;
   const Icon = type === 'terms' ? FileText : type === 'privacy' ? ShieldCheck : RotateCcw;
+  const hasPublishedLegal = Boolean(liveLegalDoc && liveLegalDoc.status === 'Published' && liveLegalDoc.contentHtml);
   const liveContent = (livePolicies?.[type] || '').trim();
   const displayContent = liveContent || meta.defaultText;
-  const isCustomPublished = Boolean(liveContent);
+  const isCustomPublished = hasPublishedLegal || Boolean(liveContent);
 
   const formattedUpdated = useMemo(() => {
-    if (!livePolicies?.updatedAt) return null;
-    const dt = new Date(livePolicies.updatedAt);
+    const rawDate = hasPublishedLegal ? liveLegalDoc?.lastUpdatedAt : livePolicies?.updatedAt;
+    if (!rawDate) return null;
+    const dt = new Date(rawDate);
     if (Number.isNaN(dt.getTime())) return null;
     return format(dt, 'dd MMM yyyy • hh:mm a');
-  }, [livePolicies?.updatedAt]);
+  }, [hasPublishedLegal, liveLegalDoc?.lastUpdatedAt, livePolicies?.updatedAt]);
 
   return (
     <div className="min-h-[85vh] w-full px-4 sm:px-6 lg:px-8 py-8 sm:py-12 max-w-5xl mx-auto space-y-6">
@@ -186,7 +202,13 @@ export function PolicyDocumentView({ type }: { type: PolicyType }) {
                 : 'bg-white text-slate-700 border-slate-200 hover:border-orange-300'
             }`}
           >
-            Refunds
+            Returns
+          </Link>
+          <Link
+            href="/policies"
+            className="px-3.5 py-2 rounded-xl text-xs font-black uppercase border-2 bg-indigo-50 text-indigo-800 border-indigo-200 hover:bg-indigo-100"
+          >
+            All Policies
           </Link>
           <Link
             href="/help-center"
@@ -208,6 +230,11 @@ export function PolicyDocumentView({ type }: { type: PolicyType }) {
             <Badge className="bg-white/90 text-slate-900 border border-slate-200 px-4 py-1 rounded-full font-black text-[10px] uppercase tracking-widest shadow-sm">
               {meta.badge}
             </Badge>
+            {hasPublishedLegal && (
+              <Badge className="bg-indigo-600 text-white border-none px-3.5 py-1 rounded-full font-black text-[10px] uppercase tracking-wider">
+                v{liveLegalDoc?.version} • Effective {liveLegalDoc?.effectiveDate}
+              </Badge>
+            )}
             {isCustomPublished && (
               <Badge className="bg-emerald-600 text-white border-none px-3.5 py-1 rounded-full font-black text-[10px] uppercase tracking-wider">
                 Published by Admin
@@ -216,11 +243,13 @@ export function PolicyDocumentView({ type }: { type: PolicyType }) {
           </div>
           <div className="space-y-1">
             <CardTitle className="text-3xl sm:text-5xl font-black text-slate-950 uppercase tracking-tight">
-              {meta.title}
+              {hasPublishedLegal ? liveLegalDoc?.title : meta.title}
             </CardTitle>
-            <p className="text-base sm:text-lg font-black text-sky-800">{meta.hindiTitle}</p>
+            <p className="text-base sm:text-lg font-black text-sky-800">
+              {hasPublishedLegal && liveLegalDoc?.hindiTitle ? liveLegalDoc.hindiTitle : meta.hindiTitle}
+            </p>
             <p className="text-xs sm:text-sm font-bold text-slate-600 max-w-2xl mx-auto pt-1">
-              {meta.subtitle}
+              {hasPublishedLegal && liveLegalDoc?.summary ? liveLegalDoc.summary : meta.subtitle}
             </p>
           </div>
           {formattedUpdated && (
@@ -239,6 +268,8 @@ export function PolicyDocumentView({ type }: { type: PolicyType }) {
                 Loading Live Policy from Cloud...
               </p>
             </div>
+          ) : hasPublishedLegal && liveLegalDoc ? (
+            <RichPolicyRenderer html={liveLegalDoc.contentHtml} />
           ) : (
             <div className="space-y-4">{renderSafePolicyBlocks(displayContent)}</div>
           )}

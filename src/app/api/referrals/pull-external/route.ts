@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { primaryAuth, secondaryFirestore } from '@/lib/firebase-admin';
+import { isSecondaryConfigured, primaryAuth, secondaryFirestore } from '@/lib/firebase-admin';
 
 /**
  * Authenticated pull endpoint for fetching matching vendors from a configured
@@ -31,13 +31,7 @@ export async function POST(request: Request) {
       })
     );
 
-    const hasProjectB = Boolean(
-      process.env.SECOND_FIREBASE_PROJECT_ID?.trim() &&
-        process.env.SECOND_FIREBASE_CLIENT_EMAIL?.trim() &&
-        process.env.SECOND_FIREBASE_PRIVATE_KEY?.trim()
-    );
-
-    if (!hasProjectB) {
+    if (!isSecondaryConfigured()) {
       return NextResponse.json({
         success: true,
         projectBConnected: false,

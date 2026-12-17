@@ -1,6 +1,6 @@
 'use client';
 
-import { User, LogOut, Diamond, Shield, Settings } from 'lucide-react';
+import { User, LogOut, Shield, Settings } from 'lucide-react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { useState, useEffect } from 'react';
@@ -15,6 +15,8 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import { BrandLogo } from '@/components/BrandLogo';
+import { InstallAppButton } from '@/components/pwa/InstallAppButton';
 
 export function Header() {
   const [isMounted, setIsMounted] = useState(false);
@@ -29,14 +31,7 @@ export function Header() {
     return (
       <header className="sticky top-0 z-50 w-full border-b bg-white dark:bg-slate-950 shadow-sm">
         <div className="container flex h-16 items-center justify-between">
-          <div className="flex items-center space-x-2">
-            <div className="bg-[#1a233a] p-1.5 rounded-lg">
-              <Diamond className="h-5 w-5 text-white rotate-45" />
-            </div>
-            <span className="font-black text-xl text-[#1a233a] dark:text-white tracking-tighter uppercase">
-              Partner Portal
-            </span>
-          </div>
+          <BrandLogo variant="compact" />
         </div>
       </header>
     );
@@ -48,34 +43,35 @@ export function Header() {
 
   return (
     <header className="sticky top-0 z-50 w-full border-b bg-white dark:bg-slate-950 shadow-sm">
-      <div className="container flex h-16 items-center justify-between">
-        <Link href="/" className="flex items-center space-x-2">
-          <div className="bg-[#1a233a] p-1.5 rounded-lg">
-            <Diamond className="h-5 w-5 text-white rotate-45" />
-          </div>
-          <span className="font-black text-xl text-[#1a233a] dark:text-white tracking-tighter uppercase">
-            Partner Portal
-          </span>
+      <div className="container flex h-16 items-center justify-between gap-2">
+        <Link href="/" className="flex items-center">
+          <BrandLogo variant="compact" />
         </Link>
 
-        <div className="flex items-center space-x-4">
+        <div className="flex items-center gap-2 sm:gap-3">
+          <InstallAppButton compact />
           {currentUser ? (
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button
                   variant="secondary"
                   size="sm"
-                  className="rounded-full gap-2 border font-bold uppercase text-[10px] tracking-widest px-3"
+                  className="rounded-2xl gap-2 border-2 border-sky-300 bg-gradient-to-r from-white via-sky-50 to-indigo-50 hover:from-sky-50 hover:to-indigo-100 text-indigo-950 font-black uppercase text-[11px] tracking-wider px-3.5 h-10 shadow-sm"
                 >
-                  <User className="h-4 w-4" />
-                  <span>Account</span>
+                  <User className="h-4 w-4 text-indigo-600" />
+                  <span>Profile</span>
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-56">
                 <DropdownMenuLabel className="text-[10px] font-black uppercase text-gray-400">
-                  Manage Account
+                  My Profile &amp; Account
                 </DropdownMenuLabel>
                 <DropdownMenuSeparator />
+                <DropdownMenuItem asChild className="font-bold text-xs uppercase cursor-pointer">
+                  <Link href="/candidate/profile" className="flex items-center">
+                    <User className="mr-2 h-3.5 w-3.5 text-indigo-600" /> My Profile
+                  </Link>
+                </DropdownMenuItem>
                 {canShowAdminLinks && (
                   <DropdownMenuItem asChild className="font-bold text-xs uppercase cursor-pointer">
                     <Link href="/admin/dashboard" className="flex items-center">
@@ -100,7 +96,7 @@ export function Header() {
                 )}
                 <DropdownMenuSeparator />
                 <DropdownMenuItem
-                  onClick={logout}
+                  onClick={() => logout()}
                   className="text-destructive font-bold text-xs uppercase cursor-pointer"
                 >
                   <LogOut className="mr-2 h-4 w-4" />
@@ -109,13 +105,23 @@ export function Header() {
               </DropdownMenuContent>
             </DropdownMenu>
           ) : (
-            <Button
-              asChild
-              size="sm"
-              className="bg-[#1a233a] hover:bg-[#252f4a] font-bold uppercase text-[10px] tracking-widest px-6 h-9"
-            >
-              <Link href="/login">Portal Login</Link>
-            </Button>
+            <div className="flex items-center gap-2">
+              <Button
+                asChild
+                size="sm"
+                variant="outline"
+                className="border-indigo-300 text-indigo-700 hover:bg-indigo-50 font-bold uppercase text-[10px] tracking-widest px-4 h-9"
+              >
+                <Link href="/signup">Create Account</Link>
+              </Button>
+              <Button
+                asChild
+                size="sm"
+                className="bg-[#1a233a] hover:bg-[#252f4a] font-bold uppercase text-[10px] tracking-widest px-5 h-9"
+              >
+                <Link href="/login">Portal Login</Link>
+              </Button>
+            </div>
           )}
         </div>
       </div>

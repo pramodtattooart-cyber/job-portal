@@ -43,18 +43,37 @@ import {
   RefreshCw,
   Copy,
   Check,
-  ArrowLeft
+  ArrowLeft,
+  KeyRound,
+  Eye,
+  EyeOff,
+  Lock,
+  Info,
+  Volume2,
+  VolumeX
 } from 'lucide-react';
 import Image from 'next/image';
 import { cn } from '@/lib/utils';
-import { useFirestore, useUser, useStorage, useDoc, useCollection } from '@/firebase';
+import { useAuth as useFirebaseAuth, useFirestore, useUser, useStorage, useDoc, useCollection } from '@/firebase';
+import {
+  createUserWithEmailAndPassword,
+  signInWithEmailAndPassword,
+  updateProfile,
+  browserLocalPersistence,
+  setPersistence,
+} from 'firebase/auth';
 import { doc, setDoc, getDoc, addDoc, collection, query, where, getDocs, limit } from 'firebase/firestore';
 import { uploadMediaFile } from '@/lib/upload-media';
+import { UserProfileButton } from '@/components/UserProfileButton';
+import { useGeminiVoiceGuide } from '@/hooks/useGeminiVoiceGuide';
 import { useToast } from '@/hooks/use-toast';
 import { errorEmitter } from '@/firebase/error-emitter';
 import { FirestorePermissionError } from '@/firebase/errors';
 import type { Job } from '@/lib/types';
 import { ProfessionalGatewayCheckout } from '@/components/ProfessionalGatewayCheckout';
+import { ensureAccountIds } from '@/lib/id-generator';
+import { resolveAuthoritativeRole } from '@/lib/rbac';
+import { saveBrowserCredentials } from '@/lib/credential-persistence';
 import {
   clearStoredPendingReferralCode,
   evaluateAndSyncReferralEligibility,
@@ -73,6 +92,7 @@ const formSchema = z.object({
   gender: z.string().optional(),
   phone: z.string().optional(),
   email: z.string().optional(),
+  accountPassword: z.string().optional(),
   hometown: z.string().optional(),
   gps: z.string().optional(),
   address: z.string().optional(),
@@ -136,6 +156,217 @@ const TRAINING_MODULES = [
   },
 ];
 
+type AvailabilityKey =
+  | 'passportPhoto'
+  | 'fullAddress'
+  | 'vehicle'
+  | 'smartphone'
+  | 'aadhaar'
+  | 'pan'
+  | 'certificate'
+  | 'jobProof';
+
+type AvailabilityMap = Record<AvailabilityKey, boolean>;
+
+const AVAILABILITY_ITEMS: Array<{
+  key: AvailabilityKey;
+  titleHi: string;
+  titleEn: string;
+  step: number;
+  hint: string;
+  previewImage?: string;
+  kycField?: 'photoUrl' | 'aadharFrontUrl' | 'panUrl' | 'schoolCert' | 'jobProofUrl';
+  imgPosition?: string;
+}> = [
+  {
+    key: 'passportPhoto',
+    titleHi: 'पासपोर्ट फोटो',
+    titleEn: 'Passport Size Photo',
+    step: 1,
+    hint: 'साफ चेहरे वाली पासपोर्ट फोटो (ID कार्ड व प्रोफाइल के लिए)',
+    previewImage: '/images/availability/passport_photo_sample_1797432971235.jpg',
+    kycField: 'photoUrl',
+    imgPosition: 'object-top',
+  },
+  {
+    key: 'aadhaar',
+    titleHi: 'पूरा आधार कार्ड',
+    titleEn: 'Full Aadhaar Card',
+    step: 3,
+    hint: 'पूरा आधार कार्ड — आगे व पीछे की साफ फोटो (पहचान सत्यापन)',
+    previewImage: '/images/availability/aadhaar_card_sample_1797432973584.jpg',
+    kycField: 'aadharFrontUrl',
+  },
+  {
+    key: 'pan',
+    titleHi: 'पूरा पैन कार्ड',
+    titleEn: 'Full PAN Card',
+    step: 3,
+    hint: '10 अंकों वाला पूरा पैन कार्ड (पेआउट व KYC वेरिफिकेशन)',
+    previewImage: '/images/availability/pan_card_sample_1797432973476.jpg',
+    kycField: 'panUrl',
+  },
+  {
+    key: 'vehicle',
+    titleHi: 'गाड़ी / बाइक',
+    titleEn: 'Personal Bike / Vehicle',
+    step: 2,
+    hint: 'फील्ड विज़िट और डिलीवरी / सर्वे काम के लिए बाइक या स्कूटी',
+    previewImage: '/images/availability/commuter_bike_sample_1797432974256.jpg',
+  },
+  {
+    key: 'smartphone',
+    titleHi: 'एंड्रॉयड स्मार्टफोन',
+    titleEn: 'Android Smartphone',
+    step: 2,
+    hint: 'ऐप चलाने, फोटो अपलोड व ऑनलाइन काम के लिए स्मार्टफोन',
+    previewImage: '/images/availability/android_smartphone_sample_1797432976659.jpg',
+  },
+  {
+    key: 'certificate',
+    titleHi: 'शिक्षा सर्टिफिकेट',
+    titleEn: 'Education Marksheet',
+    step: 3,
+    hint: '10वीं / 12वीं / ग्रेजुएशन की मार्कशीट या सर्टिफिकेट',
+    previewImage: '/images/availability/education_certificate_sample_1797432977114.jpg',
+    kycField: 'schoolCert',
+  },
+  {
+    key: 'fullAddress',
+    titleHi: 'पूरा पता / PIN कोड',
+    titleEn: 'Full Address & PIN',
+    step: 1,
+    hint: 'घर का पता, शहर, राज्य और 6 अंकों का PIN कोड',
+  },
+  {
+    key: 'jobProof',
+    titleHi: 'अनुभव / जॉब प्रूफ',
+    titleEn: 'Work / Experience Proof',
+    step: 3,
+    hint: 'पिछले काम का ID कार्ड, सैलरी स्लिप या ऑफर लेटर',
+    kycField: 'jobProofUrl',
+  },
+];
+
+function AvailabilityPreviewThumb({
+  item,
+  uploadedUrl,
+}: {
+  item: (typeof AVAILABILITY_ITEMS)[number];
+  uploadedUrl?: string;
+}) {
+  const activeSrc = uploadedUrl || item.previewImage;
+  const isUserUploaded = Boolean(uploadedUrl);
+
+  return (
+    <div className="relative w-28 h-24 sm:w-36 sm:h-28 rounded-2xl border-2 border-[#FFFCEB] bg-white shadow-[0_6px_14px_rgba(120,72,4,0.28),inset_0_1px_2px_rgba(255,255,255,0.95)] overflow-hidden shrink-0">
+      {activeSrc ? (
+        <img
+          src={activeSrc}
+          alt={item.titleEn}
+          referrerPolicy="no-referrer"
+          className={cn('w-full h-full object-cover', item.imgPosition || 'object-center')}
+        />
+      ) : item.key === 'fullAddress' ? (
+        <svg viewBox="0 0 160 120" className="w-full h-full" aria-label={item.titleEn}>
+          <defs>
+            <linearGradient id="addrBg" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stopColor="#EFF6FF" />
+              <stop offset="100%" stopColor="#DBEAFE" />
+            </linearGradient>
+            <linearGradient id="pinGrad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="#EF4444" />
+              <stop offset="100%" stopColor="#B91C1C" />
+            </linearGradient>
+          </defs>
+          <rect width="160" height="120" fill="url(#addrBg)" />
+          {/* Subtle map roads */}
+          <path d="M0 30 L160 50 M0 88 L160 66 M45 0 L68 120 M112 0 L95 120" stroke="#BFDBFE" strokeWidth="5" fill="none" />
+          <path d="M0 30 L160 50 M45 0 L68 120" stroke="#FFFFFF" strokeWidth="2.5" fill="none" />
+          {/* House card */}
+          <rect x="14" y="18" width="132" height="84" rx="10" fill="#FFFFFF" stroke="#93C5FD" strokeWidth="1.5" />
+          {/* Top postal stripe */}
+          <rect x="14" y="18" width="132" height="16" rx="6" fill="#1D4ED8" />
+          <text x="24" y="29" fill="#FFFFFF" fontSize="8" fontWeight="800" fontFamily="sans-serif">ADDRESS • PIN CODE</text>
+          {/* Red Map Pin */}
+          <g transform="translate(26,42)">
+            <path d="M16 0 C7.2 0 0 7.2 0 16 C0 27.5 16 42 16 42 C16 42 32 27.5 32 16 C32 7.2 24.8 0 16 0 Z" fill="url(#pinGrad)" />
+            <circle cx="16" cy="15" r="6.5" fill="#FFFFFF" />
+            <circle cx="16" cy="15" r="3" fill="#DC2626" />
+          </g>
+          {/* Address lines + PIN boxes */}
+          <rect x="68" y="44" width="68" height="7" rx="3.5" fill="#1E3A8A" opacity="0.85" />
+          <rect x="68" y="56" width="54" height="5.5" rx="2.75" fill="#64748B" opacity="0.7" />
+          <rect x="68" y="66" width="44" height="5.5" rx="2.75" fill="#64748B" opacity="0.55" />
+          {/* 6 PIN digits */}
+          <g transform="translate(68,78)">
+            {[0, 11, 22, 33, 44, 55].map((x, idx) => (
+              <g key={x}>
+                <rect x={x} y="0" width="9.5" height="14" rx="2" fill="#FEF3C7" stroke="#D97706" strokeWidth="1" />
+                <text x={x + 2.7} y="10" fill="#92400E" fontSize="8" fontWeight="800" fontFamily="monospace">
+                  {idx + 1}
+                </text>
+              </g>
+            ))}
+          </g>
+        </svg>
+      ) : (
+        <svg viewBox="0 0 160 120" className="w-full h-full" aria-label={item.titleEn}>
+          <defs>
+            <linearGradient id="idBg" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stopColor="#F8FAFC" />
+              <stop offset="100%" stopColor="#E2E8F0" />
+            </linearGradient>
+            <linearGradient id="idHdr" x1="0" y1="0" x2="1" y2="0">
+              <stop offset="0%" stopColor="#0F172A" />
+              <stop offset="100%" stopColor="#1E40AF" />
+            </linearGradient>
+          </defs>
+          <rect width="160" height="120" fill="url(#idBg)" />
+          {/* Lanyard slot */}
+          <rect x="66" y="4" width="28" height="7" rx="3.5" fill="#94A3B8" />
+          {/* Employee ID / Proof card */}
+          <rect x="14" y="15" width="132" height="92" rx="10" fill="#FFFFFF" stroke="#CBD5E1" strokeWidth="1.5" />
+          <rect x="14" y="15" width="132" height="22" rx="8" fill="url(#idHdr)" />
+          <text x="24" y="29" fill="#FDE68A" fontSize="8.5" fontWeight="800" fontFamily="sans-serif">EMPLOYEE ID / WORK PROOF</text>
+          {/* Portrait box */}
+          <rect x="24" y="45" width="34" height="42" rx="6" fill="#DBEAFE" stroke="#60A5FA" strokeWidth="1.2" />
+          <circle cx="41" cy="59" r="7.5" fill="#2563EB" />
+          <path d="M29 82 C29 73 53 73 53 82" fill="#2563EB" />
+          {/* Details */}
+          <rect x="66" y="47" width="66" height="7" rx="3.5" fill="#0F172A" opacity="0.85" />
+          <rect x="66" y="59" width="52" height="5.5" rx="2.75" fill="#475569" opacity="0.7" />
+          <rect x="66" y="69" width="44" height="5.5" rx="2.75" fill="#64748B" opacity="0.55" />
+          {/* Verified stamp */}
+          <rect x="66" y="81" width="68" height="15" rx="4" fill="#DCFCE7" stroke="#16A34A" strokeWidth="1" />
+          <text x="74" y="91.5" fill="#15803D" fontSize="7.5" fontWeight="800" fontFamily="sans-serif">✓ VERIFIED EXP.</text>
+        </svg>
+      )}
+      <span
+        className={cn(
+          'absolute bottom-1 left-1 px-1.5 py-0.5 rounded-md text-[9px] font-black tracking-wide shadow-sm',
+          isUserUploaded
+            ? 'bg-emerald-600/95 text-white'
+            : 'bg-[#2E1600]/85 text-[#FFE699]'
+        )}
+      >
+        {isUserUploaded ? 'आपकी फोटो ✓' : 'रियल सैंपल'}
+      </span>
+    </div>
+  );
+}
+
+const DEFAULT_AVAILABILITY: AvailabilityMap = {
+  passportPhoto: true,
+  fullAddress: true,
+  vehicle: true,
+  smartphone: true,
+  aadhaar: true,
+  pan: true,
+  certificate: true,
+  jobProof: true,
+};
+
 function ApplyFormContent() {
   const [currentStep, setCurrentStep] = useState(1);
   const [maxUnlockedStep, setMaxUnlockedStep] = useState(1);
@@ -149,7 +380,6 @@ function ApplyFormContent() {
   const [watchedVideos, setWatchedVideos] = useState<number[]>([]);
   const [activeVideoIdx, setActiveVideoIdx] = useState<number | null>(null);
   const [workerId, setWorkerId] = useState('SUP-2026-8841');
-  const [referralId] = useState('REF-SUP884');
   const [paymentMethod, setPaymentMethod] = useState('upi_direct');
   const [paymentUtr, setPaymentUtr] = useState('');
   const [copiedUpiId, setCopiedUpiId] = useState(false);
@@ -165,6 +395,29 @@ function ApplyFormContent() {
     getStoredPendingReferralCode();
   }, []);
 
+  const [showPassword, setShowPassword] = useState(false);
+  const [creatingAccount, setCreatingAccount] = useState(false);
+  const [autoCreatedInfo, setAutoCreatedInfo] = useState<{
+    candidateId: string;
+    referralId: string;
+    email: string;
+  } | null>(null);
+  const [availability, setAvailability] = useState<AvailabilityMap>(DEFAULT_AVAILABILITY);
+
+  const toggleAvailability = (key: AvailabilityKey, nextValue?: boolean) => {
+    setAvailability((prev) => ({
+      ...prev,
+      [key]: typeof nextValue === 'boolean' ? nextValue : !prev[key],
+    }));
+  };
+
+  const availableCount = useMemo(
+    () => AVAILABILITY_ITEMS.filter((item) => availability[item.key]).length,
+    [availability]
+  );
+  const unavailableCount = AVAILABILITY_ITEMS.length - availableCount;
+
+  const auth = useFirebaseAuth();
   const db = useFirestore();
   const storage = useStorage();
   const { user: authUser, loading: authLoading } = useUser();
@@ -390,6 +643,7 @@ function ApplyFormContent() {
       motherName: '',
       phone: '',
       email: '',
+      accountPassword: '',
       dob: '',
       gender: '',
       hometown: '',
@@ -416,6 +670,21 @@ function ApplyFormContent() {
       trainingDeclaration: '',
     },
   });
+
+  // Auto-prefill Name, Email, and Mobile for returning logged-in users so they never re-enter basics
+  useEffect(() => {
+    if (!authUser && !liveCandidate) return;
+    const currentVals = form.getValues();
+    if (!currentVals.fullName && (liveCandidate?.name || authUser?.displayName)) {
+      form.setValue('fullName', liveCandidate?.name || authUser?.displayName || '');
+    }
+    if (!currentVals.email && (liveCandidate?.email || authUser?.email)) {
+      form.setValue('email', liveCandidate?.email || authUser?.email || '');
+    }
+    if (!currentVals.phone && (liveCandidate?.phone || authUser?.phoneNumber)) {
+      form.setValue('phone', liveCandidate?.phone || authUser?.phoneNumber || '');
+    }
+  }, [authUser, liveCandidate, form]);
 
   const handleDetectLocation = () => {
     if (typeof window === 'undefined' || !navigator.geolocation) {
@@ -460,6 +729,18 @@ function ApplyFormContent() {
         quality: 0.72,
       });
       setKycUrls((prev: any) => ({ ...prev, [fieldName]: url }));
+      const uploadFieldToAvailabilityKey: Record<string, AvailabilityKey> = {
+        photoUrl: 'passportPhoto',
+        aadharFrontUrl: 'aadhaar',
+        aadharBackUrl: 'aadhaar',
+        panUrl: 'pan',
+        schoolCert: 'certificate',
+        jobProofUrl: 'jobProof',
+      };
+      const matchedKey = uploadFieldToAvailabilityKey[fieldName];
+      if (matchedKey) {
+        setAvailability((prev) => ({ ...prev, [matchedKey]: true }));
+      }
       toast({ title: 'Document Uploaded', description: 'Document safely saved in Cloud Storage and ready for Admin approval.' });
     } catch (err) {
       console.error('Apply form document upload error:', err);
@@ -476,6 +757,14 @@ function ApplyFormContent() {
 
   const [validationError, setValidationError] = useState<string | null>(null);
   const [copiedAppId, setCopiedAppId] = useState(false);
+  const {
+    voiceEnabled,
+    toggleVoice,
+    isLoadingVoice,
+    isSpeaking,
+    speak: speakVoice,
+    stop: stopVoice,
+  } = useGeminiVoiceGuide();
 
   const validateCurrentStep = (step: number): string | null => {
     const v = form.getValues();
@@ -483,72 +772,244 @@ function ApplyFormContent() {
       if (!(v.fullName || '').trim() || (v.fullName || '').trim().length < 2) {
         return 'कृपया अपना पूरा नाम (Full Name) सही से दर्ज करें।';
       }
-      if (!(v.fatherName || '').trim()) {
-        return 'कृपया पिता का नाम (Father Name) दर्ज करें।';
-      }
       const digits = (v.phone || '').replace(/\D/g, '');
       if (digits.length < 10) {
         return 'कृपया सही 10 अंकों का मोबाइल नंबर (Mobile Number) दर्ज करें।';
       }
       if (!(v.email || '').trim() || !(v.email || '').includes('@')) {
-        return 'कृपया सही ईमेल पता (Valid Email Address) दर्ज करें।';
+        return 'कृपया सही ईमेल पता (Valid Email Address / Gmail) दर्ज करें।';
       }
-      if (!(v.address || '').trim() || !(v.city || '').trim() || !(v.state || '').trim()) {
-        return 'कृपया पूरा पता, शहर और राज्य (Address, City & State) दर्ज करें।';
+      if (!authUser) {
+        const typedPass = (v.accountPassword || '').trim();
+        if (typedPass.length > 0 && typedPass.length < 6) {
+          return 'पासवर्ड कम से कम 6 अक्षरों का होना चाहिए (या खाली छोड़ दें तो मोबाइल नंबर पासवर्ड बन जाएगा)।';
+        }
       }
-      const pinDigits = (v.pincode || '').replace(/\D/g, '');
-      if (pinDigits.length !== 6) {
-        return 'कृपया सही 6 अंकों का PIN Code दर्ज करें।';
+      if (availability.fullAddress) {
+        const rawPin = (v.pincode || '').trim();
+        if (rawPin.length > 0 && rawPin.replace(/\D/g, '').length !== 6) {
+          return 'यदि आप PIN Code डाल रहे हैं तो कृपया सही 6 अंकों का PIN Code दर्ज करें (या ऊपर "नहीं है" चुनकर आगे बढ़ें)।';
+        }
       }
     }
     if (step === 3) {
-      const aadharDigits = (v.aadharNumber || '').replace(/\D/g, '');
-      if (aadharDigits.length !== 12) {
-        return 'कृपया सही 12 अंकों का आधार कार्ड नंबर (Aadhaar Number) दर्ज करें।';
+      if (availability.aadhaar) {
+        const rawAadhaar = (v.aadharNumber || '').trim();
+        const aadharDigits = rawAadhaar.replace(/\D/g, '');
+        if (rawAadhaar.length > 0 && aadharDigits.length !== 12) {
+          return 'यदि आप आधार नंबर डाल रहे हैं तो सही 12 अंकों का नंबर दर्ज करें (या "नहीं है" चुनकर बिना इसके सबमिट करें)।';
+        }
       }
-      const panClean = (v.panNumber || '').trim().toUpperCase();
-      if (!/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(panClean)) {
-        return 'कृपया सही PAN Card नंबर दर्ज करें (उदाहरण: ABCDE1234F)।';
-      }
-      if (!kycUrls.aadharFrontUrl) {
-        return 'कृपया आधार कार्ड फ्रंट (Aadhaar Front) अपलोड करें।';
-      }
-      if (!kycUrls.panUrl) {
-        return 'कृपया पैन कार्ड (PAN Card) अपलोड करें।';
+      if (availability.pan) {
+        const panClean = (v.panNumber || '').trim().toUpperCase();
+        if (panClean.length > 0 && !/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(panClean)) {
+          return 'यदि आप PAN नंबर डाल रहे हैं तो सही फॉर्मेट डालें (उदाहरण: ABCDE1234F) या "नहीं है" चुनकर आगे बढ़ें।';
+        }
       }
     }
     return null;
   };
 
+  // Auto-creates Firebase Auth + Firestore Agent Account directly from Job Application Form
+  const ensureApplicantAccount = async (): Promise<{
+    ok: boolean;
+    uid?: string;
+    candidateId?: string;
+    referralId?: string;
+    error?: string;
+  }> => {
+    if (auth?.currentUser?.uid) {
+      return {
+        ok: true,
+        uid: auth.currentUser.uid,
+        candidateId: liveCandidate?.candidateId || autoCreatedInfo?.candidateId,
+        referralId: liveCandidate?.referralId || autoCreatedInfo?.referralId,
+      };
+    }
+
+    if (!auth || !db) {
+      return { ok: false, error: 'कनेक्शन तैयार नहीं है। कृपया कुछ सेकंड बाद दोबारा प्रयास करें।' };
+    }
+
+    const values = form.getValues();
+    const cleanEmail = (values.email || '').trim().toLowerCase();
+    const cleanName = (values.fullName || '').trim() || cleanEmail.split('@')[0] || 'Applicant';
+    const cleanPhone = (values.phone || '').trim();
+    const phoneDigits = cleanPhone.replace(/\D/g, '');
+    const effectivePassword = (values.accountPassword || '').trim() || phoneDigits;
+
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      return { ok: false, error: 'ऑटो अकाउंट बनाने के लिए कृपया सही Gmail / Email पता दर्ज करें।' };
+    }
+    if (effectivePassword.length < 6) {
+      return { ok: false, error: 'कृपया कम से कम 6 अक्षरों का पासवर्ड या 10 अंकों का मोबाइल नंबर दर्ज करें।' };
+    }
+
+    setCreatingAccount(true);
+    try {
+      await setPersistence(auth, browserLocalPersistence).catch(() => {});
+
+      let user;
+      let isNewAccount = false;
+
+      try {
+        const cred = await createUserWithEmailAndPassword(auth, cleanEmail, effectivePassword);
+        user = cred.user;
+        isNewAccount = true;
+        await updateProfile(user, { displayName: cleanName }).catch(() => {});
+      } catch (createErr: any) {
+        if (createErr?.code === 'auth/email-already-in-use') {
+          try {
+            const loginCred = await signInWithEmailAndPassword(auth, cleanEmail, effectivePassword);
+            user = loginCred.user;
+          } catch {
+            return {
+              ok: false,
+              error:
+                'यह Gmail पहले से रजिस्टर्ड है। कृपया इस अकाउंट का सही पासवर्ड डालें या दूसरा Gmail पता दर्ज करें।',
+            };
+          }
+        } else if (createErr?.code === 'auth/weak-password') {
+          return { ok: false, error: 'पासवर्ड कम से कम 6 अक्षरों का होना चाहिए।' };
+        } else if (createErr?.code === 'auth/invalid-email') {
+          return { ok: false, error: 'कृपया सही Gmail / Email पता दर्ज करें।' };
+        } else {
+          throw createErr;
+        }
+      }
+
+      const docRef = doc(db, 'candidates', user.uid);
+      const existingSnap = await getDoc(docRef);
+      const existingData = existingSnap.exists() ? existingSnap.data() : null;
+
+      const ensured = await ensureAccountIds(db, {
+        uid: user.uid,
+        displayName: existingData?.name || cleanName,
+        email: cleanEmail,
+        existingCandidateId: existingData?.candidateId,
+        existingReferralId: existingData?.referralId,
+      });
+
+      const nowIso = new Date().toISOString();
+      const role = resolveAuthoritativeRole({
+        email: cleanEmail,
+        emailVerified: Boolean(user.emailVerified),
+      });
+
+      await setDoc(
+        docRef,
+        {
+          uid: user.uid,
+          role,
+          name: existingData?.name || cleanName,
+          email: cleanEmail,
+          emailVerified: Boolean(user.emailVerified),
+          phone: cleanPhone || existingData?.phone || '',
+          phoneVerified: Boolean(existingData?.phoneVerified),
+          authProvider: existingData?.authProvider || 'password',
+          authProviders: Array.from(new Set([...(existingData?.authProviders || []), 'password'])),
+          ...(existingData?.candidateId ? {} : { candidateId: ensured.candidateId }),
+          ...(existingData?.referralId ? {} : { referralId: ensured.referralId }),
+          status: existingData?.status || 'ACTIVE',
+          walletBalance: existingData?.walletBalance ?? 0,
+          totalEarnings: existingData?.totalEarnings ?? 0,
+          trainingProgress: existingData?.trainingProgress ?? 0,
+          kycStatus: existingData?.kycStatus || 'Not Started',
+          createdAt: existingData?.createdAt || nowIso,
+          updatedAt: nowIso,
+        },
+        { merge: true }
+      );
+
+      const pendingRef = getStoredPendingReferralCode();
+      if (isNewAccount && pendingRef && pendingRef !== ensured.referralId && pendingRef !== ensured.candidateId) {
+        await registerCandidateReferralRelationship(db, {
+          referredUid: user.uid,
+          referredName: cleanName,
+          referredEmail: cleanEmail,
+          referredPhone: cleanPhone,
+          referralCode: pendingRef,
+          registrationCompleted: true,
+          profileVerified: false,
+          paymentApproved: false,
+        }).catch(() => {});
+        clearStoredPendingReferralCode();
+      }
+
+      // Prompt Mobile / Windows Browser Password Manager to save Email + Password automatically
+      await saveBrowserCredentials({
+        email: cleanEmail,
+        password: effectivePassword,
+        name: cleanName,
+      });
+
+      setActiveCandidateDocId(user.uid);
+      setWorkerId(ensured.candidateId);
+      setAutoCreatedInfo({
+        candidateId: ensured.candidateId,
+        referralId: ensured.referralId,
+        email: cleanEmail,
+      });
+
+      toast({
+        title: isNewAccount
+          ? `ऑटो अकाउंट बन गया! (${ensured.candidateId})`
+          : `ऑटो लॉगिन हो गया! (${ensured.candidateId})`,
+        description: isNewAccount
+          ? `आपका अकाउंट और पासवर्ड सेट हो गया है (Agent ID: ${ensured.candidateId})। ब्राउज़र में Save Password पर क्लिक करें ताकि बार-बार पासवर्ड न डालना पड़े।`
+          : 'आपके मौजूदा अकाउंट से ऑटो लॉगिन हो गया है। अब फॉर्म आगे भरें।',
+      });
+
+      return {
+        ok: true,
+        uid: user.uid,
+        candidateId: ensured.candidateId,
+        referralId: ensured.referralId,
+      };
+    } catch (err: any) {
+      console.error('Auto account creation error:', err);
+      return {
+        ok: false,
+        error: err?.message || 'ऑटो अकाउंट बनाने में समस्या आई। कृपया ईमेल और पासवर्ड जांचें।',
+      };
+    } finally {
+      setCreatingAccount(false);
+    }
+  };
+
   const submitDocumentsToAdmin = async () => {
     setValidationError(null);
-    if (!authUser?.uid) {
-      toast({
-        title: 'Login Required',
-        description: 'कृपया जॉब अप्लाई करने के लिए पहले अपना अकाउंट बनाएं या लॉगिन करें।',
-        variant: 'destructive',
-      });
-      router.push('/login');
-      return;
-    }
 
     const step1Err = validateCurrentStep(1);
     if (step1Err) {
       setValidationError(step1Err);
       setCurrentStep(1);
       toast({ title: 'Validation Error', description: step1Err, variant: 'destructive' });
+      void speakVoice(`कृपया ध्यान दें, फॉर्म में एक गलती है। ${step1Err}`, 'error');
       return;
     }
     const step3Err = validateCurrentStep(3);
     if (step3Err) {
       setValidationError(step3Err);
       toast({ title: 'Validation Error', description: step3Err, variant: 'destructive' });
+      void speakVoice(`कृपया ध्यान दें, फॉर्म में एक गलती है। ${step3Err}`, 'error');
       return;
     }
 
     setIsSubmitting(true);
+    const ensuredAccount = await ensureApplicantAccount();
+    if (!ensuredAccount.ok || !ensuredAccount.uid) {
+      setIsSubmitting(false);
+      const errMsg = ensuredAccount.error || 'कृपया Step 1 में सही Gmail और पासवर्ड दर्ज करें।';
+      setValidationError(errMsg);
+      setCurrentStep(1);
+      toast({ title: 'Account Setup Required', description: errMsg, variant: 'destructive' });
+      void speakVoice(`अकाउंट बनाने में एक समस्या आई है। ${errMsg}`, 'error');
+      return;
+    }
+
     const values = form.getValues();
-    const targetCandidateUid = authUser.uid;
+    const targetCandidateUid = ensuredAccount.uid;
 
     // Duplicate Application Prevention: check if this user already has an active application for this job
     if (db && !activeApplicationId) {
@@ -568,7 +1029,7 @@ function ApplyFormContent() {
         if (existing) {
           const existingData = existing.data();
           const existingAppId = existing.id;
-          const existingWorkerId = existingData.candidateId || workerId;
+          const existingWorkerId = existingData.candidateId || ensuredAccount.candidateId || workerId;
           setActiveApplicationId(existingAppId);
           setWorkerId(existingWorkerId);
           setActiveCandidateDocId(targetCandidateUid);
@@ -582,6 +1043,10 @@ function ApplyFormContent() {
             title: 'Duplicate Submission Prevented',
             description: `आप इस जॉब के लिए पहले ही आवेदन कर चुके हैं। Application ID: ${existingAppId}`,
           });
+          void speakVoice(
+            'आपका आवेदन पहले से जमा हो चुका है। अब कृपया स्टेप 4 में अपना अप्रूवल और अगली प्रक्रिया पूरी करें।',
+            'info'
+          );
           return;
         }
       } catch (dupErr) {
@@ -590,65 +1055,82 @@ function ApplyFormContent() {
     }
 
     const randomNum = Math.floor(1000 + Math.random() * 9000);
-    const generatedWorkerId = `SUP-2026-${randomNum}`;
+    const resolvedPermanentCandidateId =
+      liveCandidate?.candidateId || ensuredAccount.candidateId || autoCreatedInfo?.candidateId || `SUP-2026-${randomNum}`;
+    const generatedWorkerId = resolvedPermanentCandidateId;
     const generatedAppId = activeApplicationId || `APP_${Date.now()}_${randomNum}`;
     const nowIso = new Date().toISOString();
 
     const cleanName = (values.fullName || '').trim() || 'Applicant';
-    const cleanPan = (values.panNumber || '').trim().toUpperCase();
-    const fullFormattedAddress = [
-      values.address,
-      values.landmark ? `Near ${values.landmark}` : '',
-      values.city,
-      values.district,
-      values.state,
-      values.pincode ? `PIN - ${values.pincode}` : '',
-    ]
-      .map((s) => (s || '').trim())
-      .filter(Boolean)
-      .join(', ');
+    const cleanPan = availability.pan ? (values.panNumber || '').trim().toUpperCase() : '';
+    const cleanAadhaar = availability.aadhaar ? (values.aadharNumber || '').trim() : '';
+    const fullFormattedAddress = availability.fullAddress
+      ? [
+          values.address,
+          values.landmark ? `Near ${values.landmark}` : '',
+          values.city,
+          values.district,
+          values.state,
+          values.pincode ? `PIN - ${values.pincode}` : '',
+        ]
+          .map((s) => (s || '').trim())
+          .filter(Boolean)
+          .join(', ')
+      : 'Not Available (Will Provide Later)';
 
-    const effectiveReferralId = liveCandidate?.referralId || referralId;
+    const availableItemsList = AVAILABILITY_ITEMS.filter((i) => availability[i.key]).map((i) => i.titleEn);
+    const unavailableItemsList = AVAILABILITY_ITEMS.filter((i) => !availability[i.key]).map((i) => i.titleEn);
+
+    const effectiveReferralId = liveCandidate?.referralId || ensuredAccount.referralId || autoCreatedInfo?.referralId || '';
     const applicationPayload = {
       id: generatedAppId,
       jobId,
       jobTitle: selectedJob?.title || 'Field Partner Position',
       candidateUid: targetCandidateUid,
-      candidateId: generatedWorkerId,
-      referralId: effectiveReferralId,
+      candidateId: resolvedPermanentCandidateId,
+      ...(effectiveReferralId ? { referralId: effectiveReferralId } : {}),
       status: 'Pending',
+      availabilityChecklist: { ...availability },
+      availabilitySummary: {
+        availableItems: availableItemsList,
+        unavailableItems: unavailableItemsList,
+      },
       personalInfo: {
         ...values,
         fullName: cleanName,
-        panNumber: cleanPan,
-        fullFormattedAddress,
+        aadharNumber: cleanAadhaar || 'Not Available',
+        panNumber: cleanPan || 'Not Available',
+        fullFormattedAddress: fullFormattedAddress || 'Not Available',
       },
       addressDetails: {
-        address: (values.address || '').trim(),
+        address: availability.fullAddress ? (values.address || '').trim() : 'Not Available',
         landmark: (values.landmark || '').trim(),
-        city: (values.city || '').trim(),
-        district: (values.district || '').trim(),
-        state: (values.state || '').trim(),
-        pincode: (values.pincode || '').trim(),
+        city: availability.fullAddress ? (values.city || '').trim() : '',
+        district: availability.fullAddress ? (values.district || '').trim() : '',
+        state: availability.fullAddress ? (values.state || '').trim() : '',
+        pincode: availability.fullAddress ? (values.pincode || '').trim() : '',
         hometown: (values.hometown || '').trim(),
         gps: (values.gps || '').trim(),
-        fullFormattedAddress,
+        fullFormattedAddress: fullFormattedAddress || 'Not Available',
       },
       vehicleDetails: {
-        vehicleType: values.vehicleType || '',
-        vehicleModel: (values.vehicleModel || '').trim(),
-        vehicleReg: (values.vehicleReg || '').trim().toUpperCase(),
+        available: availability.vehicle,
+        vehicleType: availability.vehicle ? values.vehicleType || '' : 'No Vehicle / Not Available',
+        vehicleModel: availability.vehicle ? (values.vehicleModel || '').trim() : '',
+        vehicleReg: availability.vehicle ? (values.vehicleReg || '').trim().toUpperCase() : '',
       },
       mobileDetails: {
-        mobileBrand: (values.mobileBrand || '').trim(),
-        mobileModel: (values.mobileModel || '').trim(),
-        mobileRam: values.mobileRam || '',
+        available: availability.smartphone,
+        mobileBrand: availability.smartphone ? (values.mobileBrand || '').trim() : 'Not Available',
+        mobileModel: availability.smartphone ? (values.mobileModel || '').trim() : '',
+        mobileRam: availability.smartphone ? values.mobileRam || '' : '',
       },
       kycDocs: { ...kycUrls },
       jobProof: {
-        previousCompany: (values.previousCompany || '').trim() || 'Not Provided',
-        jobExperienceDuration: (values.jobExperienceDuration || '').trim() || 'Not Provided',
-        previousJobRole: (values.previousJobRole || '').trim(),
+        available: availability.jobProof,
+        previousCompany: availability.jobProof ? (values.previousCompany || '').trim() || 'Not Provided' : 'Not Available',
+        jobExperienceDuration: availability.jobProof ? (values.jobExperienceDuration || '').trim() || 'Not Provided' : 'Not Available',
+        previousJobRole: availability.jobProof ? (values.previousJobRole || '').trim() : '',
         jobProofUrl: kycUrls.jobProofUrl || '',
       },
       trainingFeeAmount,
@@ -657,8 +1139,8 @@ function ApplyFormContent() {
 
     const candidatePayload = {
       uid: targetCandidateUid,
-      candidateId: generatedWorkerId,
-      ...(liveCandidate?.referralId ? {} : { referralId: effectiveReferralId }),
+      ...(liveCandidate?.candidateId || ensuredAccount.candidateId ? {} : { candidateId: generatedWorkerId }),
+      ...(liveCandidate?.referralId || ensuredAccount.referralId ? {} : effectiveReferralId ? { referralId: effectiveReferralId } : {}),
       jobId,
       jobTitle: selectedJob?.title || 'Field Partner Position',
       applicationId: generatedAppId,
@@ -670,27 +1152,32 @@ function ApplyFormContent() {
       phone: (values.phone || '').trim(),
       email: (values.email || '').trim(),
       hometown: (values.hometown || '').trim(),
-      address: (values.address || '').trim(),
+      address: availability.fullAddress ? (values.address || '').trim() : 'Not Available',
       landmark: (values.landmark || '').trim(),
-      city: (values.city || '').trim(),
-      district: (values.district || '').trim(),
-      state: (values.state || '').trim(),
-      pincode: (values.pincode || '').trim(),
+      city: availability.fullAddress ? (values.city || '').trim() : '',
+      district: availability.fullAddress ? (values.district || '').trim() : '',
+      state: availability.fullAddress ? (values.state || '').trim() : '',
+      pincode: availability.fullAddress ? (values.pincode || '').trim() : '',
       gps: (values.gps || '').trim(),
-      fullFormattedAddress,
+      fullFormattedAddress: fullFormattedAddress || 'Not Available',
       highestQual: values.highestQual || '',
-      vehicleType: values.vehicleType || '',
-      vehicleModel: (values.vehicleModel || '').trim(),
-      vehicleReg: (values.vehicleReg || '').trim().toUpperCase(),
-      mobileBrand: (values.mobileBrand || '').trim(),
-      mobileModel: (values.mobileModel || '').trim(),
-      mobileRam: values.mobileRam || '',
+      vehicleType: availability.vehicle ? values.vehicleType || '' : 'No Vehicle / Not Available',
+      vehicleModel: availability.vehicle ? (values.vehicleModel || '').trim() : '',
+      vehicleReg: availability.vehicle ? (values.vehicleReg || '').trim().toUpperCase() : '',
+      mobileBrand: availability.smartphone ? (values.mobileBrand || '').trim() : 'Not Available',
+      mobileModel: availability.smartphone ? (values.mobileModel || '').trim() : '',
+      mobileRam: availability.smartphone ? values.mobileRam || '' : '',
       extraSkills: (values.extraSkills || '').trim(),
-      aadharNumber: (values.aadharNumber || '').trim(),
-      panNumber: cleanPan,
-      previousCompany: (values.previousCompany || '').trim() || 'Not Provided',
-      jobExperienceDuration: (values.jobExperienceDuration || '').trim() || 'Not Provided',
-      previousJobRole: (values.previousJobRole || '').trim(),
+      aadharNumber: cleanAadhaar || 'Not Available',
+      panNumber: cleanPan || 'Not Available',
+      previousCompany: availability.jobProof ? (values.previousCompany || '').trim() || 'Not Provided' : 'Not Available',
+      jobExperienceDuration: availability.jobProof ? (values.jobExperienceDuration || '').trim() || 'Not Provided' : 'Not Available',
+      previousJobRole: availability.jobProof ? (values.previousJobRole || '').trim() : '',
+      availabilityChecklist: { ...availability },
+      availabilitySummary: {
+        availableItems: availableItemsList,
+        unavailableItems: unavailableItemsList,
+      },
       selfieUrl: kycUrls.photoUrl || '',
       aadharFrontUrl: kycUrls.aadharFrontUrl || '',
       aadharBackUrl: kycUrls.aadharBackUrl || '',
@@ -699,9 +1186,10 @@ function ApplyFormContent() {
       jobProofUrl: kycUrls.jobProofUrl || '',
       kycDocs: { ...kycUrls },
       jobProof: {
-        previousCompany: (values.previousCompany || '').trim() || 'Not Provided',
-        jobExperienceDuration: (values.jobExperienceDuration || '').trim() || 'Not Provided',
-        previousJobRole: (values.previousJobRole || '').trim(),
+        available: availability.jobProof,
+        previousCompany: availability.jobProof ? (values.previousCompany || '').trim() || 'Not Provided' : 'Not Available',
+        jobExperienceDuration: availability.jobProof ? (values.jobExperienceDuration || '').trim() || 'Not Provided' : 'Not Available',
+        previousJobRole: availability.jobProof ? (values.previousJobRole || '').trim() : '',
         jobProofUrl: kycUrls.jobProofUrl || '',
       },
       applicationStatus: 'Pending',
@@ -768,6 +1256,10 @@ function ApplyFormContent() {
         title: 'Documents Sent to Admin!',
         description: 'आपकी जानकारी और डॉक्यूमेंट एडमिन अप्रूवल के लिए भेज दिए गए हैं।',
       });
+      void speakVoice(
+        'आपका स्टेप 3 पूरा हो चुका है और आपके डॉक्यूमेंट्स एडमिन अप्रूवल के लिए भेज दिए गए हैं। अब कृपया स्टेप 4 में अप्रूवल और ट्रेनिंग फीस की प्रक्रिया पूरी करें।',
+        'success'
+      );
     } catch (err) {
       console.error('Document submission error:', err);
       errorEmitter.emit('permission-error', new FirestorePermissionError({ path: 'applications', operation: 'create' }));
@@ -776,6 +1268,10 @@ function ApplyFormContent() {
         description: 'Could not send documents to Admin. Please try again.',
         variant: 'destructive',
       });
+      void speakVoice(
+        'डॉक्यूमेंट्स सबमिट करने में तकनीकी समस्या आई है। कृपया कुछ सेकंड बाद दोबारा प्रयास करें।',
+        'error'
+      );
     } finally {
       setIsSubmitting(false);
     }
@@ -786,18 +1282,45 @@ function ApplyFormContent() {
     if (errMsg) {
       setValidationError(errMsg);
       toast({ title: 'कृपया सही जानकारी भरें', description: errMsg, variant: 'destructive' });
+      void speakVoice(`कृपया ध्यान दें, फॉर्म में एक गलती है। ${errMsg}`, 'error');
       return;
     }
     setValidationError(null);
+
+    // On Step 1, automatically create/sign-in the user's account right from the form (no pre-login wall!)
+    if (currentStep === 1 && !auth?.currentUser?.uid) {
+      const acc = await ensureApplicantAccount();
+      if (!acc.ok) {
+        const msg = acc.error || 'ऑटो अकाउंट बनाने में त्रुटि आई। कृपया जांचें।';
+        setValidationError(msg);
+        toast({ title: 'Account Setup Error', description: msg, variant: 'destructive' });
+        void speakVoice(`अकाउंट बनाने में एक समस्या आई है। ${msg}`, 'error');
+        return;
+      }
+    }
 
     if (currentStep === 3) {
       await submitDocumentsToAdmin();
       return;
     }
 
-    setCurrentStep((prev) => prev + 1);
-    setMaxUnlockedStep((prev) => Math.max(prev, currentStep + 1));
+    const completedStep = currentStep;
+    const nextStep = currentStep + 1;
+    setCurrentStep(nextStep);
+    setMaxUnlockedStep((prev) => Math.max(prev, nextStep));
     window.scrollTo({ top: 0, behavior: 'smooth' });
+
+    if (completedStep === 1) {
+      void speakVoice(
+        'बधाई हो! आपका स्टेप 1 पूरा हो चुका है और आपका अकाउंट तैयार है। अब कृपया स्टेप 2 में अपनी गाड़ी और स्मार्टफोन की जानकारी भरें।',
+        'success'
+      );
+    } else if (completedStep === 2) {
+      void speakVoice(
+        'बहुत बढ़िया! आपका स्टेप 2 पूरा हो चुका है। अब कृपया स्टेप 3 में अपने जरूरी डॉक्यूमेंट्स, आधार, पैन और अनुभव की जानकारी भरकर सबमिट करें।',
+        'success'
+      );
+    }
   };
 
   const copyApplicationId = () => {
@@ -838,6 +1361,10 @@ function ApplyFormContent() {
           title: hasTimedOut ? 'ऑटो-अप्रूवल पूरा हुआ!' : 'Admin Approval मिल गया!',
           description: 'अब आप ट्रेनिंग फीस पेमेंट पूरा कर सकते हैं।',
         });
+        void speakVoice(
+          'बधाई हो! आपका एडमिन अप्रूवल मिल गया है। अब कृपया ट्रेनिंग फीस पेमेंट पूरा करें ताकि स्टेप 5 की ट्रेनिंग शुरू हो सके।',
+          'success'
+        );
       } else if (status === 'Rejected') {
         setAdminRejected(true);
         setAdminApproved(false);
@@ -846,11 +1373,19 @@ function ApplyFormContent() {
           description: 'एडमिन ने आपके डॉक्यूमेंट रिजेक्ट किए हैं। कृपया दोबारा अपलोड करें।',
           variant: 'destructive',
         });
+        void speakVoice(
+          'कृपया ध्यान दें, एडमिन ने आपके डॉक्यूमेंट्स में सुधार मांगा है। कृपया दोबारा सही डॉक्यूमेंट अपलोड करें।',
+          'error'
+        );
       } else {
         toast({
           title: 'अभी एडमिन अप्रूवल पेंडिंग है',
           description: 'यदि एडमिन पहले अप्रूव न करें तो 30 मिनट बाद अपने आप अप्रूव होकर ट्रेनिंग फीस पेमेंट खुल जाएगा।',
         });
+        void speakVoice(
+          'अभी आपका एडमिन अप्रूवल पेंडिंग है। कृपया थोड़ी देर प्रतीक्षा करें।',
+          'info'
+        );
       }
     } catch (err) {
       console.error('Error checking admin approval status:', err);
@@ -875,6 +1410,10 @@ function ApplyFormContent() {
         description: 'कृपया पेमेंट करने के बाद अपना UTR, Payment ID या Transaction Reference नंबर दर्ज करें।',
         variant: 'destructive',
       });
+      void speakVoice(
+        'कृपया ध्यान दें, फॉर्म में एक गलती है। पेमेंट करने के बाद अपना यू टी आर या ट्रांजैक्शन रेफरेंस नंबर जरूर दर्ज करें।',
+        'error'
+      );
       return;
     }
 
@@ -939,6 +1478,10 @@ function ApplyFormContent() {
         title: 'ट्रेनिंग फीस पेमेंट सफल!',
         description: 'पेमेंट लाइव सेव हो गया है — अब सभी ट्रेनिंग मॉड्यूल खुल गए हैं।',
       });
+      void speakVoice(
+        'बधाई हो! आपका स्टेप 4, ट्रेनिंग फीस पेमेंट पूरा हो चुका है। अब कृपया स्टेप 5 के सभी 4 ट्रेनिंग वीडियो पूरे देखें।',
+        'success'
+      );
     } catch (err) {
       console.error('Training fee payment update error:', err);
       toast({ title: 'Payment Sync Error', description: 'Please try again.', variant: 'destructive' });
@@ -957,6 +1500,10 @@ function ApplyFormContent() {
   const finalizeEnrollment = async () => {
     if (watchedVideos.length < 4) {
       toast({ title: 'Training Incomplete', description: 'कृपया सभी 4 ट्रेनिंग मॉड्यूल पूरे देखें।', variant: 'destructive' });
+      void speakVoice(
+        'कृपया ध्यान दें, अभी ट्रेनिंग पूरी नहीं हुई है। आगे बढ़ने से पहले सभी 4 ट्रेनिंग वीडियो पूरे देखें।',
+        'error'
+      );
       return;
     }
     const declarationText = (form.getValues('trainingDeclaration') || '').trim();
@@ -966,6 +1513,10 @@ function ApplyFormContent() {
         description: 'कृपया शॉर्ट में कुछ भी लिखें (जैसे: Done, OK, Complete या पूरा हो गया)।',
         variant: 'destructive',
       });
+      void speakVoice(
+        'कृपया ध्यान दें, नीचे डिक्लेरेशन बॉक्स खाली है। कृपया उसमें डन, ओके या पूरा हो गया लिखें।',
+        'error'
+      );
       return;
     }
 
@@ -980,8 +1531,8 @@ function ApplyFormContent() {
           {
             uid: finalUid,
             jobId,
-            candidateId: workerId,
-            ...(liveCandidate?.referralId ? {} : { referralId }),
+            ...(liveCandidate?.candidateId ? {} : { candidateId: workerId }),
+            ...(liveCandidate?.referralId ? { referralId: liveCandidate.referralId } : {}),
             status: 'CandidateAccepted',
             applicationStatus: 'Verified',
             kycStatus: 'Verified',
@@ -1014,6 +1565,10 @@ function ApplyFormContent() {
         title: 'ट्रेनिंग कंप्लीट & वेरिफाइड!',
         description: 'आपका यूजर डैशबोर्ड अब खुल रहा है...',
       });
+      void speakVoice(
+        'बधाई हो! आपका स्टेप 5 पूरा हो चुका है और आपका जॉब आवेदन सफलतापूर्वक वेरिफाई हो गया है। अब आप अपना यूजर डैशबोर्ड खोल सकते हैं।',
+        'success'
+      );
     } catch (err) {
       console.error('Enrollment finalization error:', err);
       // Still let verified user proceed to Step 6 & Dashboard cleanly if guest update is blocked by rules
@@ -1054,6 +1609,7 @@ function ApplyFormContent() {
       gender: 'Male',
       phone: '+91 98204 77190',
       email: 'rajesh.verma@jobconnect.in',
+      accountPassword: form.getValues('accountPassword') || '9820477190',
       hometown: 'Patna, Bihar',
       address: 'Flat 302, Sai Krupa Residency, Andheri East',
       landmark: 'Near Metro Station Gate 2',
@@ -1116,38 +1672,6 @@ function ApplyFormContent() {
     );
   }
 
-  if (!authUser) {
-    return (
-      <div className="min-h-[100dvh] w-full bg-gradient-to-br from-sky-50 via-white to-indigo-50 text-slate-900 flex items-center justify-center p-6">
-        <div className="w-full max-w-lg rounded-[36px] box-3d-sky p-8 sm:p-10 text-center space-y-6">
-          <div className="h-16 w-16 rounded-2xl bg-gradient-to-br from-sky-500 to-indigo-600 border-2 border-white text-white flex items-center justify-center mx-auto shadow-lg">
-            <ShieldCheck className="h-8 w-8" />
-          </div>
-          <div className="space-y-2">
-            <h1 className="text-2xl sm:text-3xl font-black uppercase tracking-tight text-slate-950">अकाउंट लॉगिन ज़रूरी है</h1>
-            <p className="text-sm sm:text-base font-bold text-slate-700 leading-relaxed">
-              जॉब अप्लाई करने और अपना डैशबोर्ड ओपन करने के लिए पहले नया अकाउंट बनाएं (Sign Up) या लॉगिन (Login) करें।
-            </p>
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
-            <Link
-              href="/signup"
-              className="w-full h-13 rounded-2xl btn-3d-primary text-white font-black uppercase text-xs tracking-wider flex items-center justify-center transition"
-            >
-              नया अकाउंट बनाएं (Sign Up)
-            </Link>
-            <Link
-              href="/login"
-              className="w-full h-13 rounded-2xl bg-white hover:bg-sky-50 border-2 border-sky-300 text-sky-900 font-black uppercase text-xs tracking-wider flex items-center justify-center transition shadow-sm"
-            >
-              लॉगिन करें (Sign In)
-            </Link>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
   return (
     <div className="min-h-[100dvh] w-full overflow-x-hidden bg-gradient-to-br from-sky-50 via-white to-indigo-50 text-slate-900 flex flex-col font-sans antialiased">
       {/* Full-Screen Bright Light 3D Top Bar */}
@@ -1174,20 +1698,57 @@ function ApplyFormContent() {
             </div>
           </div>
           <div className="flex items-center gap-2 shrink-0">
-            <Link
-              href="/candidate/dashboard"
-              className="hidden sm:inline-flex h-10 px-4 rounded-xl bg-indigo-50 hover:bg-indigo-100 border-2 border-indigo-200 text-indigo-800 text-xs font-black uppercase items-center gap-1.5"
+            <button
+              type="button"
+              onClick={toggleVoice}
+              title={voiceEnabled ? 'Gemini Voice Guide ON (Click to Mute)' : 'Gemini Voice Guide Muted (Click to Enable)'}
+              aria-label={voiceEnabled ? 'Mute Voice Guide' : 'Enable Voice Guide'}
+              className={cn(
+                'h-10 px-3 sm:px-3.5 rounded-xl border-2 text-[11px] sm:text-xs font-black transition flex items-center gap-1.5 cursor-pointer shrink-0',
+                voiceEnabled
+                  ? isSpeaking || isLoadingVoice
+                    ? 'bg-gradient-to-r from-indigo-600 to-sky-600 text-white border-sky-200 shadow-md'
+                    : 'bg-sky-50 hover:bg-sky-100 text-indigo-800 border-sky-300'
+                  : 'bg-slate-100 hover:bg-slate-200 text-slate-600 border-slate-300'
+              )}
             >
-              My Dashboard
-            </Link>
+              {isLoadingVoice ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : voiceEnabled ? (
+                <Volume2 className={cn('w-4 h-4', isSpeaking && 'animate-pulse')} />
+              ) : (
+                <VolumeX className="w-4 h-4" />
+              )}
+              <span className="hidden sm:inline">
+                {isSpeaking ? 'बोल रहा है...' : voiceEnabled ? 'Voice ON' : 'Voice OFF'}
+              </span>
+            </button>
             <button
               type="button"
               onClick={quickDemoAutoFill}
-              className="btn-3d-emerald px-3.5 sm:px-4 py-2 rounded-xl text-white text-[11px] sm:text-xs font-black transition flex items-center gap-1.5 cursor-pointer shrink-0"
+              className="btn-3d-emerald px-3 sm:px-4 py-2 rounded-xl text-white text-[11px] sm:text-xs font-black transition flex items-center gap-1.5 cursor-pointer shrink-0"
             >
               <Sparkles className="w-3.5 h-3.5" />
-              <span>Auto Fill</span>
+              <span className="hidden sm:inline">Auto Fill</span>
+              <span className="sm:hidden">Fill</span>
             </button>
+            {(authUser || autoCreatedInfo) && (
+              <>
+                <Link
+                  href="/candidate/dashboard"
+                  className="hidden md:inline-flex h-10 px-3.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 border-2 border-indigo-200 text-indigo-800 text-xs font-black uppercase items-center gap-1.5"
+                >
+                  Dashboard
+                </Link>
+                <UserProfileButton
+                  compact
+                  forceVisible
+                  fallbackName={form.watch('fullName') || liveCandidate?.name || ''}
+                  fallbackPhotoUrl={kycUrls.photoUrl || liveCandidate?.selfieUrl || authUser?.photoURL || ''}
+                  skipFirestoreFetch
+                />
+              </>
+            )}
           </div>
         </div>
       </header>
@@ -1306,205 +1867,516 @@ function ApplyFormContent() {
             </div>
           </div>
 
-          <div className="p-4 sm:p-8 lg:p-10 bg-white">
-            {/* Step Banner */}
-            <div className="matrix-banner-3d px-6 py-6 rounded-[24px] text-center text-white mb-6">
-              <div className="w-12 h-12 mx-auto mb-2.5 rounded-2xl bg-white/20 backdrop-blur-sm border-2 border-white/50 flex items-center justify-center text-white shadow-lg">
+          <div className="p-4 sm:p-8 lg:p-10 bg-gradient-to-br from-sky-50 via-blue-50/75 to-pink-50 border-t-2 border-sky-200">
+            {/* UPFRONT PURE REAL 3D GOLD INFORMATION & AVAILABILITY PANEL (ONLY THIS BOX IN GOLD) */}
+            <div className="mb-7 rounded-[28px] bg-[linear-gradient(138deg,#FFF8D6_0%,#F8D46B_24%,#D99B23_52%,#FCE995_75%,#BD7E0D_100%)] border-2 border-[#FFF7CC] ring-1 ring-[#9A6208]/50 p-5 sm:p-7 shadow-[0_10px_0_0_#945C08,0_22px_42px_-8px_rgba(148,92,8,0.5),inset_0_2px_5px_rgba(255,255,255,0.95),inset_0_-3px_8px_rgba(148,92,8,0.28)]">
+              <div className="flex flex-wrap items-start justify-between gap-3 mb-5">
+                <div className="flex items-start gap-3.5 max-w-3xl">
+                  <div className="w-12 h-12 rounded-2xl bg-[linear-gradient(145deg,#FFFCE2_0%,#F4C44E_50%,#B8780A_100%)] text-[#3D2200] flex items-center justify-center border-2 border-[#FFF8D2] shadow-[0_4px_0_0_#875206,0_8px_16px_rgba(135,82,6,0.35),inset_0_2px_3px_rgba(255,255,255,0.95)] shrink-0">
+                    <Info className="w-6 h-6" />
+                  </div>
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center px-3.5 py-0.5 rounded-full bg-[linear-gradient(180deg,#FFF8D4_0%,#F2BE42_100%)] text-[#3B2000] font-black uppercase text-[10px] tracking-widest border border-[#FFFCE8] shadow-[0_3px_0_0_#9A6108]">
+                        INFORMATION • जरूरी जानकारी
+                      </span>
+                      <span className="inline-flex items-center px-3 py-0.5 rounded-full bg-[#3B2000] text-[#FFE082] font-black uppercase text-[10px] tracking-wider border border-[#F5C54E]/70 shadow-[0_3px_0_0_#221100]">
+                        ✓ Continue Without Blocking
+                      </span>
+                    </div>
+                    <h3 className="text-base sm:text-xl font-black text-[#361D00] leading-snug drop-shadow-[0_1px_0_rgba(255,255,255,0.65)]">
+                      आपके पास क्या है और क्या नहीं है? — पहले ही जानकारी देखें व चुनें
+                    </h3>
+                    <p className="text-xs sm:text-sm font-extrabold text-[#4A2800] leading-relaxed">
+                      अगर आपके पास नीचे दी गई कोई भी चीज़ (जैसे गाड़ी, पैन कार्ड, आधार फोटो, सर्टिफिकेट या जॉब प्रूफ) <span className="underline font-black">नहीं है</span>, तो उस पर <strong className="text-[#2E1600]">&quot;नहीं है&quot;</strong> चुनें — आपका फॉर्म <strong className="text-[#2E1600]">फिर भी बिना रुके आगे बढ़ेगा और सबमिट होगा!</strong>
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <span className="px-3.5 py-1.5 rounded-xl bg-[linear-gradient(180deg,#FFFDF2_0%,#FFE48F_100%)] border border-[#FFFBE8] text-xs font-black text-[#3B2000] shadow-[0_3px_0_0_#9A6108]">
+                    पास है: {availableCount}/{AVAILABILITY_ITEMS.length}
+                  </span>
+                  <span className="px-3.5 py-1.5 rounded-xl bg-[#3B2000] border border-[#F5C54E] text-xs font-black text-[#FFE082] shadow-[0_3px_0_0_#221100]">
+                    नहीं है: {unavailableCount} (Continue OK)
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {AVAILABILITY_ITEMS.map((item) => {
+                  const hasItem = availability[item.key];
+                  const uploadedUrl = item.kycField ? String(kycUrls?.[item.kycField] || '') : '';
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      onClick={() => toggleAvailability(item.key)}
+                      className={cn(
+                        'p-4 sm:p-5 rounded-[22px] border-2 text-left transition-all flex items-center gap-4 min-h-[124px] sm:min-h-[138px] cursor-pointer active:translate-y-0.5',
+                        hasItem
+                          ? 'bg-[linear-gradient(155deg,#FFFDF0_0%,#FFE38B_48%,#E5A92C_100%)] border-[#FFFCEB] shadow-[0_6px_0_0_#965D07,0_12px_22px_rgba(135,82,6,0.28),inset_0_2px_3px_rgba(255,255,255,0.95)] hover:brightness-105'
+                          : 'bg-[linear-gradient(155deg,#F3DDA6_0%,#D7AD58_100%)] border-[#A97114] shadow-[0_4px_0_0_#7A4B06,inset_0_1px_2px_rgba(255,248,220,0.55)] hover:brightness-105'
+                      )}
+                    >
+                      {/* Realistic Side Preview Image for Instant Recognition */}
+                      <AvailabilityPreviewThumb item={item} uploadedUrl={uploadedUrl} />
+
+                      {/* Large Readable Document Info + Status Toggle */}
+                      <div className="flex-1 min-w-0 flex flex-col justify-between self-stretch gap-2">
+                        <div>
+                          <div className="flex items-start justify-between gap-2">
+                            <p className="text-base sm:text-lg font-black text-[#331B00] leading-tight">
+                              {item.titleHi}
+                            </p>
+                            <span className="text-[10px] sm:text-xs font-black px-2 py-0.5 rounded-lg bg-[#3B2000]/15 text-[#3B2000] border border-[#9A6108]/35 shrink-0">
+                              Step {item.step}
+                            </span>
+                          </div>
+                          <p className="text-xs sm:text-sm font-extrabold text-[#5C3400] mt-0.5">
+                            {item.titleEn}
+                          </p>
+                          <p className="text-[11px] sm:text-xs font-bold text-[#4A2800]/90 mt-1 leading-snug line-clamp-2">
+                            {item.hint}
+                          </p>
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                          <span
+                            className={cn(
+                              'inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs sm:text-sm font-black uppercase',
+                              hasItem
+                                ? 'bg-[linear-gradient(180deg,#FFF8D2_0%,#F0B937_100%)] text-[#381E00] border border-[#FFFBE8] shadow-[0_3px_0_0_#8E5806]'
+                                : 'bg-[#3B2000] text-[#FFE082] shadow-[0_3px_0_0_#1E0F00]'
+                            )}
+                          >
+                            {hasItem ? (
+                              <>
+                                <Check className="w-4 h-4 stroke-[3]" />
+                                <span>मेरे पास है</span>
+                              </>
+                            ) : (
+                              <>
+                                <X className="w-4 h-4 stroke-[3]" />
+                                <span>नहीं है</span>
+                              </>
+                            )}
+                          </span>
+                          <span className="text-[11px] font-black text-[#4A2800] underline decoration-[#8E5806]/60">
+                            टैप कर बदलें
+                          </span>
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Step Banner in Light Blue-Pink Mix 3D */}
+            <div className="px-6 py-6 rounded-[24px] text-center mb-6 bg-gradient-to-r from-sky-100 via-blue-50 to-pink-100 border-2 border-white shadow-[0_12px_28px_-8px_rgba(56,189,248,0.28),0_6px_0_0_rgba(244,114,182,0.28),inset_0_2px_4px_rgba(255,255,255,0.95)] text-slate-900">
+              <div className="w-12 h-12 mx-auto mb-2.5 rounded-2xl bg-gradient-to-br from-sky-400 via-blue-500 to-pink-400 border-2 border-white flex items-center justify-center text-white shadow-md">
                 <meta.icon className="w-6 h-6" />
               </div>
-              <h2 className="font-black text-xl sm:text-3xl uppercase tracking-wide">
+              <h2 className="font-black text-xl sm:text-3xl uppercase tracking-wide text-slate-900">
                 {meta.title}
               </h2>
-              <p className="text-xs font-bold tracking-[0.2em] uppercase text-sky-100 mt-1">
+              <p className="text-xs font-black tracking-[0.2em] uppercase text-pink-700 mt-1">
                 {meta.subtitle}
               </p>
             </div>
 
-            {/* Clear Validation Error Banner */}
+            {/* Clear Validation Error Banner with Gemini Voice Replay */}
             {validationError && (
-              <div className="mb-6 p-4 sm:p-5 rounded-2xl bg-rose-50 border-2 border-rose-300 text-rose-900 flex items-start gap-3 shadow-sm">
+              <div className="mb-6 p-4 sm:p-5 rounded-2xl bg-rose-50 border-2 border-rose-300 text-rose-900 flex flex-wrap sm:flex-nowrap items-start gap-3 shadow-sm">
                 <AlertCircle className="w-6 h-6 text-rose-600 shrink-0 mt-0.5" />
-                <div className="flex-1">
+                <div className="flex-1 min-w-0">
                   <p className="text-xs font-black uppercase tracking-wider text-rose-700">Validation Error • कृपया सुधार करें</p>
                   <p className="text-sm sm:text-base font-bold mt-0.5">{validationError}</p>
                 </div>
-                <button type="button" onClick={() => setValidationError(null)} className="text-rose-600 hover:text-rose-800 p-1">
-                  <X className="w-5 h-5" />
-                </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void speakVoice(`कृपया ध्यान दें, फॉर्म में एक गलती है। ${validationError}`, 'error', true)
+                    }
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-black shadow-sm cursor-pointer"
+                  >
+                    <Volume2 className="w-3.5 h-3.5" />
+                    <span>सुनें</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      stopVoice();
+                      setValidationError(null);
+                    }}
+                    className="text-rose-600 hover:text-rose-800 p-1 cursor-pointer"
+                    aria-label="Close validation alert"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
               </div>
             )}
 
             <div className="w-full">
-              {/* STEP 1: IDENTITY */}
+              {/* STEP 1: IDENTITY + AUTO ACCOUNT & PASSWORD */}
               {currentStep === 1 && (
-                <div className="space-y-8 animate-in slide-in-from-right-4 duration-300">
-                  <div className="flex flex-col sm:flex-row items-center gap-5 bg-gradient-to-r from-sky-50 via-blue-50 to-indigo-50 p-5 sm:p-6 rounded-[24px] border-2 border-sky-200 shadow-sm">
-                    <div className="relative w-24 h-24 rounded-3xl bg-white border-4 border-sky-300 flex items-center justify-center overflow-hidden shrink-0 shadow-md">
-                      {kycUrls.photoUrl ? (
-                        <Image src={kycUrls.photoUrl} alt="Preview" fill className="object-cover" unoptimized />
-                      ) : (
-                        <Camera className="w-9 h-9 text-sky-500" />
-                      )}
+                <form
+                  autoComplete="on"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    handleNext();
+                  }}
+                  className="space-y-8 animate-in slide-in-from-right-4 duration-300"
+                >
+                  <div className="bg-gradient-to-r from-sky-100/80 via-blue-50/80 to-pink-100/80 p-5 sm:p-6 rounded-[24px] border-2 border-sky-200 shadow-[0_8px_22px_-8px_rgba(56,189,248,0.22),0_4px_0_0_rgba(244,114,182,0.22),inset_0_2px_4px_rgba(255,255,255,0.9)] space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-sky-200/80">
+                      <span className="text-xs font-black uppercase tracking-wider text-sky-950">
+                        पासपोर्ट फोटो स्थिति (Passport Photo Status)
+                      </span>
+                      <AvailabilityTogglePill
+                        hasItem={availability.passportPhoto}
+                        onChange={(val) => toggleAvailability('passportPhoto', val)}
+                      />
                     </div>
-                    <div className="text-center sm:text-left flex-1">
-                      <div className="text-base sm:text-lg font-black text-slate-950">
-                        Live Passport Photograph (पासपोर्ट फोटो) <span className="text-rose-600">*</span>
-                      </div>
-                      <p className="text-xs sm:text-sm font-bold text-slate-600 mt-1">
-                        अपनी साफ पासपोर्ट साइज फोटो अपलोड करें (ID कार्ड और प्रोफाइल के लिए)
-                      </p>
-                      <div className="mt-3 flex justify-center sm:justify-start gap-2.5">
-                        <input
-                          type="file"
-                          id="photo-up"
-                          className="hidden"
-                          accept="image/*"
-                          onChange={(e) => handlePhotoUpload(e, 'photoUrl')}
-                        />
-                        <button
-                          type="button"
-                          disabled={uploadingField === 'photoUrl'}
-                          onClick={() => document.getElementById('photo-up')?.click()}
-                          className="btn-3d-primary px-5 py-2.5 rounded-xl text-white text-xs sm:text-sm font-black flex items-center gap-2"
-                        >
-                          {uploadingField === 'photoUrl' ? (
-                            <>
-                              <Loader2 className="w-4 h-4 animate-spin" />
-                              <span>Uploading...</span>
-                            </>
+                    {availability.passportPhoto ? (
+                      <div className="flex flex-col sm:flex-row items-center gap-5">
+                        <div className="relative w-24 h-24 rounded-3xl bg-white border-4 border-pink-200 flex items-center justify-center overflow-hidden shrink-0 shadow-md">
+                          {kycUrls.photoUrl ? (
+                            <Image src={kycUrls.photoUrl} alt="Preview" fill className="object-cover" unoptimized />
                           ) : (
-                            <>
-                              <Upload className="w-4 h-4" />
-                              <span>{kycUrls.photoUrl ? 'Change Photo' : 'Upload Photo'}</span>
-                            </>
+                            <Camera className="w-9 h-9 text-sky-500" />
                           )}
-                        </button>
+                        </div>
+                        <div className="text-center sm:text-left flex-1">
+                          <div className="text-base sm:text-lg font-black text-slate-900">
+                            Live Passport Photograph (पासपोर्ट फोटो)
+                          </div>
+                          <p className="text-xs sm:text-sm font-bold text-slate-600 mt-1">
+                            अपनी साफ पासपोर्ट साइज फोटो अपलोड करें (फोटो न होने पर ऊपर &quot;नहीं है&quot; चुनकर भी आगे बढ़ सकते हैं)
+                          </p>
+                          <div className="mt-3 flex justify-center sm:justify-start gap-2.5">
+                            <input
+                              type="file"
+                              id="photo-up"
+                              className="hidden"
+                              accept="image/*"
+                              onChange={(e) => handlePhotoUpload(e, 'photoUrl')}
+                            />
+                            <button
+                              type="button"
+                              disabled={uploadingField === 'photoUrl'}
+                              onClick={() => document.getElementById('photo-up')?.click()}
+                              className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-sky-500 via-blue-500 to-pink-500 hover:from-sky-600 hover:to-pink-600 text-white border-2 border-white shadow-md text-xs sm:text-sm font-black flex items-center gap-2 cursor-pointer"
+                            >
+                              {uploadingField === 'photoUrl' ? (
+                                <>
+                                  <Loader2 className="w-4 h-4 animate-spin" />
+                                  <span>Uploading...</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Upload className="w-4 h-4" />
+                                  <span>{kycUrls.photoUrl ? 'Change Photo' : 'Upload Photo'}</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <SkippedInfoNotice
+                        title="पासपोर्ट फोटो अभी नहीं है (Marked Not Available)"
+                        onRestore={() => toggleAvailability('passportPhoto', true)}
+                      />
+                    )}
+                  </div>
+
+                  <div className="bg-gradient-to-br from-sky-50/95 via-white to-pink-50/90 p-5 sm:p-7 rounded-[24px] border-2 border-sky-200 shadow-[0_8px_22px_-8px_rgba(56,189,248,0.2),0_4px_0_0_rgba(191,219,254,0.45),inset_0_2px_4px_rgba(255,255,255,0.95)] space-y-5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-pink-200/70 pb-3">
+                      <span className="text-sm font-black uppercase tracking-wider text-slate-900 flex items-center gap-2">
+                        <User className="w-5 h-5 text-sky-600" />
+                        <span>व्यक्तिगत जानकारी (Basic Identity Details)</span>
+                      </span>
+                      <span className="text-[11px] font-black text-pink-800 bg-pink-100/90 border border-pink-200 px-3 py-1 rounded-full">
+                        केवल नाम, मोबाइल और Gmail जरूरी है
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+                      <FormInput label="Full Name (पूरा नाम) *" name="fullName" placeholder="e.g. Rajesh Verma" autoComplete="name" form={form} />
+                      <FormInput label="Father's Name (पिता का नाम)" name="fatherName" placeholder="e.g. Suresh Verma (Optional)" form={form} />
+                      <FormInput label="Mother's Name (माता का नाम)" name="motherName" placeholder="e.g. Sunita Devi" form={form} />
+                      <FormInput label="Date of Birth (जन्म तिथि)" name="dob" type="date" placeholder="YYYY-MM-DD" form={form} />
+                      <FormSelect label="Gender (लिंग)" name="gender" options={['Male', 'Female', 'Other']} form={form} />
+                      <FormInput label="Mobile Number (मोबाइल नंबर) *" name="phone" type="tel" autoComplete="tel" placeholder="+91 98xxx xxxxx" form={form} />
+                      <FormInput label="Gmail / Email Address (ईमेल पता) *" name="email" type="email" autoComplete="username" placeholder="name@gmail.com" form={form} />
+                      <div className="space-y-1.5">
+                        <Label className="text-xs font-black uppercase tracking-wider text-slate-800 ml-1">
+                          Highest Qualification (शिक्षा)
+                        </Label>
+                        <Select value={form.watch('highestQual')} onValueChange={(v) => form.setValue('highestQual', v)}>
+                          <SelectTrigger className="input-3d-light h-14 text-base font-extrabold text-slate-900 rounded-2xl">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent className="bg-white text-slate-900 font-bold border-2 border-sky-200 rounded-2xl shadow-xl">
+                            <SelectItem value="10th Pass" className="font-bold">10th Pass</SelectItem>
+                            <SelectItem value="12th Pass" className="font-bold">12th Pass</SelectItem>
+                            <SelectItem value="Graduate (B.A / B.Com / B.Sc)" className="font-bold">Graduate</SelectItem>
+                            <SelectItem value="Post Graduate" className="font-bold">Post Graduate</SelectItem>
+                          </SelectContent>
+                        </Select>
                       </div>
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-                    <FormInput label="Full Name (पूरा नाम) *" name="fullName" placeholder="e.g. Rajesh Verma" form={form} />
-                    <FormInput label="Father's Name (पिता का नाम) *" name="fatherName" placeholder="e.g. Suresh Verma" form={form} />
-                    <FormInput label="Mother's Name (माता का नाम)" name="motherName" placeholder="e.g. Sunita Devi" form={form} />
-                    <FormInput label="Date of Birth (जन्म तिथि)" name="dob" type="date" placeholder="YYYY-MM-DD" form={form} />
-                    <FormSelect label="Gender (लिंग)" name="gender" options={['Male', 'Female', 'Other']} form={form} />
-                    <FormInput label="Mobile Number (मोबाइल नंबर) *" name="phone" placeholder="+91 98xxx xxxxx" form={form} />
-                    <FormInput label="Email Address (ईमेल पता) *" name="email" placeholder="name@domain.com" form={form} />
-                    <div className="space-y-1.5">
-                      <Label className="text-xs font-black uppercase tracking-wider text-slate-800 ml-1">
-                        Highest Qualification (शिक्षा)
-                      </Label>
-                      <Select value={form.watch('highestQual')} onValueChange={(v) => form.setValue('highestQual', v)}>
-                        <SelectTrigger className="input-3d-light h-14 text-base font-extrabold text-slate-900 rounded-2xl">
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent className="bg-white text-slate-900 font-bold border-2 border-sky-200 rounded-2xl shadow-xl">
-                          <SelectItem value="10th Pass" className="font-bold">10th Pass</SelectItem>
-                          <SelectItem value="12th Pass" className="font-bold">12th Pass</SelectItem>
-                          <SelectItem value="Graduate (B.A / B.Com / B.Sc)" className="font-bold">Graduate</SelectItem>
-                          <SelectItem value="Post Graduate" className="font-bold">Post Graduate</SelectItem>
-                        </SelectContent>
-                      </Select>
+                  {/* AUTO ACCOUNT & PASSWORD SETUP BLOCK — No Separate Signup Needed! */}
+                  {!authUser ? (
+                    <div className="bg-gradient-to-br from-sky-100/75 via-pink-50/85 to-blue-50 p-5 sm:p-7 rounded-[24px] border-2 border-pink-200 space-y-4 shadow-[0_8px_22px_-8px_rgba(236,72,153,0.18),0_4px_0_0_rgba(147,197,253,0.4),inset_0_2px_4px_rgba(255,255,255,0.95)]">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex items-center gap-2.5">
+                          <div className="h-10 w-10 rounded-xl bg-gradient-to-br from-sky-500 to-pink-500 text-white flex items-center justify-center shadow-sm shrink-0 border border-white">
+                            <KeyRound className="w-5 h-5" />
+                          </div>
+                          <div>
+                            <p className="text-sm font-black uppercase tracking-wider text-slate-900">
+                              ऑटो अकाउंट और पासवर्ड सेटअप (Auto Account &amp; Password)
+                            </p>
+                            <p className="text-xs font-bold text-slate-600">
+                              फॉर्म भरते ही आपका अकाउंट अपने-आप बन जाएगा और Mobile / Windows ब्राउज़र में सेव हो जाएगा (बार-बार पासवर्ड नहीं डालना पड़ेगा)
+                            </p>
+                          </div>
+                        </div>
+                        <Badge className="bg-gradient-to-r from-sky-600 to-pink-500 text-white border-none px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-wider">
+                          <Lock className="w-3 h-3 mr-1 inline" /> Auto Save Enabled
+                        </Badge>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
+                        <div className="md:col-span-7 space-y-1.5">
+                          <Label className="text-xs font-black uppercase tracking-wider text-slate-800 ml-1">
+                            Create Account Password (लॉगिन पासवर्ड बनाएं)
+                          </Label>
+                          <div className="relative">
+                            <Input
+                              {...form.register('accountPassword')}
+                              type={showPassword ? 'text' : 'password'}
+                              autoComplete="new-password"
+                              placeholder="कम से कम 6 अक्षर (खाली छोड़ें तो मोबाइल नंबर पासवर्ड बनेगा)"
+                              className="h-14 input-3d-light text-base font-extrabold tracking-wide rounded-2xl pl-4 pr-12"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowPassword((prev) => !prev)}
+                              className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-900 p-1 cursor-pointer"
+                              aria-label={showPassword ? 'Hide password' : 'Show password'}
+                            >
+                              {showPassword ? <EyeOff className="w-5 h-5" /> : <Eye className="w-5 h-5" />}
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="md:col-span-5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const digits = (form.getValues('phone') || '').replace(/\D/g, '');
+                              if (digits.length < 6) {
+                                toast({
+                                  title: 'पहले मोबाइल नंबर लिखें',
+                                  description: 'ऊपर 10 अंकों का मोबाइल नंबर लिखें, फिर इस बटन से उसे पासवर्ड बनाएं।',
+                                  variant: 'destructive',
+                                });
+                                return;
+                              }
+                              form.setValue('accountPassword', digits, { shouldDirty: true });
+                              setShowPassword(true);
+                              toast({
+                                title: 'मोबाइल नंबर पासवर्ड सेट हुआ!',
+                                description: 'आपका मोबाइल नंबर ही आपका लॉगिन पासवर्ड बन गया है और ब्राउज़र में सेव होगा।',
+                              });
+                            }}
+                            className="w-full h-14 px-4 rounded-2xl bg-white hover:bg-pink-50 border-2 border-pink-300 text-slate-900 font-black text-xs uppercase tracking-wider flex items-center justify-center gap-2 shadow-sm transition cursor-pointer"
+                          >
+                            <Smartphone className="w-4 h-4 text-pink-600 shrink-0" />
+                            <span>मोबाइल नंबर को पासवर्ड बनाएं</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      <p className="text-[11px] font-bold text-sky-950 bg-white/80 border border-sky-200 rounded-xl px-3.5 py-2">
+                        टिप: ऊपर अपना Gmail और मोबाइल नंबर भरें। जो पासवर्ड आप यहाँ डालेंगे (या मोबाइल नंबर), वही आपका स्थायी लॉगिन पासवर्ड बन जाएगा और Mobile/Windows पर अपने-आप लॉगिन सेव रहेगा।
+                      </p>
                     </div>
-                  </div>
+                  ) : (
+                    <div className="bg-gradient-to-r from-sky-100/80 to-pink-100/80 border-2 border-sky-200 rounded-2xl px-5 py-3.5 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2.5 text-slate-900">
+                        <CheckCircle2 className="w-5 h-5 text-sky-600 shrink-0" />
+                        <span className="text-xs sm:text-sm font-black">
+                          Account Active: {authUser.email || autoCreatedInfo?.email || 'Verified User'}
+                          {(liveCandidate?.candidateId || autoCreatedInfo?.candidateId) && (
+                            <span className="ml-2 font-mono text-pink-700">
+                              ({liveCandidate?.candidateId || autoCreatedInfo?.candidateId})
+                            </span>
+                          )}
+                        </span>
+                      </div>
+                      <span className="text-[11px] font-bold text-sky-800">
+                        Auto-Saved Session Active
+                      </span>
+                    </div>
+                  )}
 
                   {/* COMPLETE ADDRESS & LOCATION BLOCK */}
-                  <div className="bg-gradient-to-br from-indigo-50/80 via-white to-sky-50/80 p-5 sm:p-7 rounded-[24px] border-2 border-indigo-200 space-y-5 shadow-sm">
+                  <div className="bg-gradient-to-br from-sky-50/95 via-blue-50/75 to-pink-50/95 p-5 sm:p-7 rounded-[24px] border-2 border-sky-200 space-y-5 shadow-[0_8px_22px_-8px_rgba(56,189,248,0.2),0_4px_0_0_rgba(244,114,182,0.2),inset_0_2px_4px_rgba(255,255,255,0.95)]">
                     <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div className="flex items-center gap-2 text-sm font-black text-indigo-800 uppercase tracking-wider">
-                        <MapPin className="w-5 h-5 text-indigo-600" />
-                        <span>पूरा पता और लोकेशन (Complete Address &amp; Location) *</span>
+                      <div className="flex items-center gap-2 text-sm font-black text-sky-950 uppercase tracking-wider">
+                        <MapPin className="w-5 h-5 text-pink-600" />
+                        <span>पूरा पता और लोकेशन (Complete Address &amp; Location)</span>
                       </div>
-                      <button
-                        type="button"
-                        onClick={handleDetectLocation}
-                        disabled={detectingLocation}
-                        className="btn-3d-emerald px-4 py-2 rounded-xl text-white text-xs font-black uppercase tracking-wider flex items-center gap-2 cursor-pointer"
-                      >
-                        {detectingLocation ? (
-                          <Loader2 className="w-4 h-4 animate-spin" />
-                        ) : (
-                          <MapPin className="w-4 h-4" />
+                      <div className="flex flex-wrap items-center gap-2">
+                        <AvailabilityTogglePill
+                          hasItem={availability.fullAddress}
+                          onChange={(val) => toggleAvailability('fullAddress', val)}
+                        />
+                        {availability.fullAddress && (
+                          <button
+                            type="button"
+                            onClick={handleDetectLocation}
+                            disabled={detectingLocation}
+                            className="px-4 py-2 rounded-xl bg-gradient-to-r from-sky-500 to-pink-500 hover:from-sky-600 hover:to-pink-600 text-white border border-white text-xs font-black uppercase tracking-wider flex items-center gap-2 cursor-pointer shadow-sm"
+                          >
+                            {detectingLocation ? (
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                            ) : (
+                              <MapPin className="w-4 h-4" />
+                            )}
+                            <span>{detectingLocation ? 'Detecting...' : 'Detect Live GPS'}</span>
+                          </button>
                         )}
-                        <span>{detectingLocation ? 'Detecting...' : 'Detect Live GPS'}</span>
-                      </button>
+                      </div>
                     </div>
 
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-                      <FormInput
-                        label="Hometown / Where From (कहां से हैं) *"
-                        name="hometown"
-                        placeholder="e.g. Patna, Bihar"
-                        form={form}
+                    {availability.fullAddress ? (
+                      <>
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                          <FormInput
+                            label="Hometown / Where From (कहां से हैं)"
+                            name="hometown"
+                            placeholder="e.g. Patna, Bihar"
+                            form={form}
+                          />
+                          <FormInput
+                            label="Live Location / GPS (करंट लोकेशन)"
+                            name="gps"
+                            placeholder="Area name or click Detect Live GPS"
+                            form={form}
+                          />
+                        </div>
+
+                        <FormInput
+                          label="House No. / Street / Mohalla (मकान नंबर / गली / पूरा पता)"
+                          name="address"
+                          placeholder="House No, Building, Street, Mohalla / Colony"
+                          form={form}
+                        />
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+                          <FormInput label="Nearby Landmark (नजदीकी लैंडमार्क)" name="landmark" placeholder="Near School / Chowk" form={form} />
+                          <FormInput label="Village / City / Town (गांव / शहर)" name="city" placeholder="City or Village Name" form={form} />
+                          <FormInput label="District (जिला)" name="district" placeholder="District Name" form={form} />
+                          <FormInput label="State (राज्य)" name="state" placeholder="e.g. Bihar, Maharashtra, UP" form={form} />
+                          <FormInput label="PIN Code (6-Digit पिन कोड)" name="pincode" placeholder="e.g. 800001" form={form} />
+                        </div>
+                      </>
+                    ) : (
+                      <SkippedInfoNotice
+                        title="पूरा पता / PIN अभी उपलब्ध नहीं है — आप फिर भी आगे बढ़ सकते हैं"
+                        onRestore={() => toggleAvailability('fullAddress', true)}
                       />
-                      <FormInput
-                        label="Live Location / GPS (करंट लोकेशन)"
-                        name="gps"
-                        placeholder="Area name or click Detect Live GPS"
-                        form={form}
-                      />
-                    </div>
-
-                    <FormInput
-                      label="House No. / Street / Mohalla (मकान नंबर / गली / पूरा पता) *"
-                      name="address"
-                      placeholder="House No, Building, Street, Mohalla / Colony"
-                      form={form}
-                    />
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
-                      <FormInput label="Nearby Landmark (नजदीकी लैंडमार्क)" name="landmark" placeholder="Near School / Chowk" form={form} />
-                      <FormInput label="Village / City / Town (गांव / शहर) *" name="city" placeholder="City or Village Name" form={form} />
-                      <FormInput label="District (जिला) *" name="district" placeholder="District Name" form={form} />
-                      <FormInput label="State (राज्य) *" name="state" placeholder="e.g. Bihar, Maharashtra, UP" form={form} />
-                      <FormInput label="PIN Code (6-Digit पिन कोड) *" name="pincode" placeholder="e.g. 800001" form={form} />
-                    </div>
+                    )}
                   </div>
 
                   <div className="flex justify-end pt-2">
                     <button
-                      type="button"
-                      onClick={handleNext}
-                      className="btn-3d-primary px-10 py-4 rounded-2xl text-white text-sm font-black uppercase tracking-widest flex items-center gap-2"
+                      type="submit"
+                      disabled={creatingAccount}
+                      className="px-10 py-4 rounded-2xl bg-gradient-to-r from-sky-500 via-blue-500 to-pink-500 hover:from-sky-600 hover:to-pink-600 text-white border-2 border-white shadow-[0_6px_0_0_rgba(59,130,246,0.35),0_12px_24px_rgba(236,72,153,0.25)] text-sm font-black uppercase tracking-widest flex items-center gap-2 cursor-pointer transition"
                     >
-                      <span>Continue to Job Info</span> <ChevronRight className="w-5 h-5" />
+                      {creatingAccount ? (
+                        <>
+                          <Loader2 className="w-5 h-5 animate-spin" />
+                          <span>Creating Account &amp; Saving...</span>
+                        </>
+                      ) : (
+                        <>
+                          <span>{!authUser ? 'Save Account & Continue' : 'Continue to Job Info'}</span>
+                          <ChevronRight className="w-5 h-5" />
+                        </>
+                      )}
                     </button>
                   </div>
-                </div>
+                </form>
               )}
 
               {/* STEP 2: JOB & HARDWARE INFO */}
               {currentStep === 2 && (
                 <div className="space-y-6 animate-in slide-in-from-right-4 duration-300">
-                  <div className="bg-sky-50/80 p-6 rounded-[24px] border-2 border-sky-200 space-y-5">
-                    <div className="flex items-center gap-2 text-sm font-black text-sky-800 uppercase tracking-wider">
-                      <Bike className="w-5 h-5 text-sky-600" /> <span>Vehicle Details (गाड़ी की जानकारी) *</span>
-                    </div>
-                    <div className="grid sm:grid-cols-3 gap-4">
-                      <FormSelect
-                        label="Vehicle Type (गाड़ी का प्रकार)"
-                        name="vehicleType"
-                        options={['Motorcycle / Bike', 'Scooter / Activa', 'Electric', 'Car', 'Auto / Tempo', 'Cycle', 'No Vehicle']}
-                        form={form}
+                  <div className="bg-gradient-to-br from-sky-50/95 via-blue-50/70 to-pink-50/95 p-6 rounded-[24px] border-2 border-sky-200 space-y-5 shadow-[0_8px_22px_-8px_rgba(56,189,248,0.2),0_4px_0_0_rgba(244,114,182,0.2),inset_0_2px_4px_rgba(255,255,255,0.95)]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-sm font-black text-sky-950 uppercase tracking-wider">
+                        <Bike className="w-5 h-5 text-sky-600" /> <span>Vehicle Details (गाड़ी की जानकारी)</span>
+                      </div>
+                      <AvailabilityTogglePill
+                        hasItem={availability.vehicle}
+                        onChange={(val) => toggleAvailability('vehicle', val)}
                       />
-                      <FormInput label="Vehicle Model (मॉडल)" name="vehicleModel" placeholder="e.g. Hero Splendor" form={form} />
-                      <FormInput label="Reg Number (गाड़ी नंबर)" name="vehicleReg" placeholder="MH 01 XX 0000" form={form} />
                     </div>
+                    {availability.vehicle ? (
+                      <div className="grid sm:grid-cols-3 gap-4">
+                        <FormSelect
+                          label="Vehicle Type (गाड़ी का प्रकार)"
+                          name="vehicleType"
+                          options={['Motorcycle / Bike', 'Scooter / Activa', 'Electric', 'Car', 'Auto / Tempo', 'Cycle', 'No Vehicle']}
+                          form={form}
+                        />
+                        <FormInput label="Vehicle Model (मॉडल)" name="vehicleModel" placeholder="e.g. Hero Splendor" form={form} />
+                        <FormInput label="Reg Number (गाड़ी नंबर)" name="vehicleReg" placeholder="MH 01 XX 0000" form={form} />
+                      </div>
+                    ) : (
+                      <SkippedInfoNotice
+                        title="गाड़ी / बाइक नहीं है — बिना गाड़ी के भी आपका फॉर्म आगे बढ़ेगा"
+                        onRestore={() => toggleAvailability('vehicle', true)}
+                      />
+                    )}
                   </div>
 
-                  <div className="bg-emerald-50/80 p-6 rounded-[24px] border-2 border-emerald-200 space-y-5">
-                    <div className="flex items-center gap-2 text-sm font-black text-emerald-800 uppercase tracking-wider">
-                      <Smartphone className="w-5 h-5 text-emerald-600" /> <span>Mobile Device (मोबाइल जानकारी) *</span>
+                  <div className="bg-gradient-to-br from-sky-50/95 via-blue-50/70 to-pink-50/95 p-6 rounded-[24px] border-2 border-pink-200 space-y-5 shadow-[0_8px_22px_-8px_rgba(236,72,153,0.18),0_4px_0_0_rgba(191,219,254,0.45),inset_0_2px_4px_rgba(255,255,255,0.95)]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-sm font-black text-sky-950 uppercase tracking-wider">
+                        <Smartphone className="w-5 h-5 text-pink-600" /> <span>Mobile Device (मोबाइल जानकारी)</span>
+                      </div>
+                      <AvailabilityTogglePill
+                        hasItem={availability.smartphone}
+                        onChange={(val) => toggleAvailability('smartphone', val)}
+                      />
                     </div>
-                    <div className="grid sm:grid-cols-3 gap-4">
-                      <FormInput label="Mobile Brand" name="mobileBrand" placeholder="e.g. Samsung" form={form} />
-                      <FormInput label="Model Name" name="mobileModel" placeholder="e.g. Galaxy M34" form={form} />
-                      <FormSelect label="RAM" name="mobileRam" options={['4 GB', '6 GB', '8 GB', '12 GB']} form={form} />
-                    </div>
+                    {availability.smartphone ? (
+                      <div className="grid sm:grid-cols-3 gap-4">
+                        <FormInput label="Mobile Brand" name="mobileBrand" placeholder="e.g. Samsung" form={form} />
+                        <FormInput label="Model Name" name="mobileModel" placeholder="e.g. Galaxy M34" form={form} />
+                        <FormSelect label="RAM" name="mobileRam" options={['4 GB', '6 GB', '8 GB', '12 GB']} form={form} />
+                      </div>
+                    ) : (
+                      <SkippedInfoNotice
+                        title="अपना स्मार्टफोन अभी नहीं है — फिर भी आप आगे बढ़ सकते हैं"
+                        onRestore={() => toggleAvailability('smartphone', true)}
+                      />
+                    )}
                   </div>
 
-                  <div className="bg-violet-50/80 p-6 rounded-[24px] border-2 border-violet-200 space-y-3">
+                  <div className="bg-gradient-to-br from-sky-50/95 via-blue-50/70 to-pink-50/95 p-6 rounded-[24px] border-2 border-sky-200 space-y-3 shadow-[0_8px_22px_-8px_rgba(56,189,248,0.2),inset_0_2px_4px_rgba(255,255,255,0.95)]">
                     <FormInput
                       label="Extra Skills / Additional Details (अन्य जानकारी / हुनर)"
                       name="extraSkills"
@@ -1517,14 +2389,14 @@ function ApplyFormContent() {
                     <button
                       type="button"
                       onClick={() => setCurrentStep(1)}
-                      className="px-7 py-3.5 rounded-2xl bg-slate-100 hover:bg-slate-200 border-2 border-slate-300 text-slate-900 text-xs font-black uppercase tracking-wider"
+                      className="px-7 py-3.5 rounded-2xl bg-gradient-to-r from-sky-100 to-pink-100 hover:from-sky-200 hover:to-pink-200 border-2 border-sky-200 text-slate-900 text-xs font-black uppercase tracking-wider cursor-pointer"
                     >
                       ← Back
                     </button>
                     <button
                       type="button"
                       onClick={handleNext}
-                      className="btn-3d-primary px-10 py-4 rounded-2xl text-white text-sm font-black uppercase tracking-wider flex items-center justify-center gap-2"
+                      className="px-10 py-4 rounded-2xl bg-gradient-to-r from-sky-500 via-blue-500 to-pink-500 hover:from-sky-600 hover:to-pink-600 text-white border-2 border-white shadow-[0_6px_0_0_rgba(59,130,246,0.35),0_12px_24px_rgba(236,72,153,0.25)] text-sm font-black uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer"
                     >
                       <span>Continue to KYC &amp; Documents</span> <ChevronRight className="w-5 h-5" />
                     </button>
@@ -1535,71 +2407,153 @@ function ApplyFormContent() {
               {/* STEP 3: FULL DOCUMENTS & JOB PROOF */}
               {currentStep === 3 && (
                 <div className="space-y-6 animate-in slide-in-from-right-4 duration-300">
-                  <div className="bg-sky-50/80 p-6 sm:p-7 rounded-[24px] border-2 border-sky-200 space-y-5">
-                    <div className="text-sm font-black uppercase tracking-wider text-sky-900 flex items-center gap-2">
-                      <FileText className="w-5 h-5 text-sky-600" />
-                      <span>KYC &amp; Document Upload (आधार, पैन और सर्टिफिकेट) *</span>
+                  <div className="bg-gradient-to-br from-sky-50/95 via-blue-50/70 to-pink-50/95 p-6 sm:p-7 rounded-[24px] border-2 border-sky-200 space-y-5 shadow-[0_8px_22px_-8px_rgba(56,189,248,0.2),0_4px_0_0_rgba(244,114,182,0.2),inset_0_2px_4px_rgba(255,255,255,0.95)]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-sm font-black uppercase tracking-wider text-sky-950 flex items-center gap-2">
+                        <FileText className="w-5 h-5 text-sky-600" />
+                        <span>KYC &amp; Document Upload (आधार, पैन और सर्टिफिकेट)</span>
+                      </div>
+                      <span className="text-[11px] font-black text-pink-800 bg-pink-100/90 border border-pink-200 px-3 py-1 rounded-full">
+                        कोई डॉक्यूमेंट न होने पर &quot;नहीं है&quot; चुनें — फॉर्म फिर भी सबमिट होगा
+                      </span>
                     </div>
-                    <div className="grid sm:grid-cols-2 gap-5">
-                      <FormInput label="आधार कार्ड नंबर (12-Digit Aadhaar) *" name="aadharNumber" placeholder="XXXX XXXX XXXX" form={form} />
-                      <FormInput label="पैन कार्ड नंबर (PAN Number) *" name="panNumber" placeholder="ABCDE1234F" form={form} />
+
+                    {/* Aadhaar Card Block */}
+                    <div className="p-4 sm:p-5 rounded-2xl bg-gradient-to-br from-white via-sky-50/60 to-pink-50/70 border-2 border-sky-200 space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs sm:text-sm font-black uppercase text-slate-900">
+                          आधार कार्ड (Aadhaar Card)
+                        </span>
+                        <AvailabilityTogglePill
+                          hasItem={availability.aadhaar}
+                          onChange={(val) => toggleAvailability('aadhaar', val)}
+                        />
+                      </div>
+                      {availability.aadhaar ? (
+                        <div className="space-y-4">
+                          <FormInput label="आधार कार्ड नंबर (12-Digit Aadhaar)" name="aadharNumber" placeholder="XXXX XXXX XXXX (Optional)" form={form} />
+                          <div className="grid sm:grid-cols-2 gap-4">
+                            <DocUp
+                              label="आधार कार्ड फ्रंट (Aadhaar Front)"
+                              field="aadharFrontUrl"
+                              url={kycUrls.aadharFrontUrl}
+                              uploading={uploadingField === 'aadharFrontUrl'}
+                              onUp={handlePhotoUpload}
+                            />
+                            <DocUp
+                              label="आधार कार्ड बैक (Aadhaar Back)"
+                              field="aadharBackUrl"
+                              url={kycUrls.aadharBackUrl}
+                              uploading={uploadingField === 'aadharBackUrl'}
+                              onUp={handlePhotoUpload}
+                            />
+                          </div>
+                        </div>
+                      ) : (
+                        <SkippedInfoNotice
+                          title="आधार कार्ड अभी उपलब्ध नहीं है — बिना आधार के भी आवेदन सबमिट होगा"
+                          onRestore={() => toggleAvailability('aadhaar', true)}
+                        />
+                      )}
                     </div>
-                    <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4 pt-2">
-                      <DocUp
-                        label="आधार कार्ड फ्रंट (Aadhaar Front) *"
-                        field="aadharFrontUrl"
-                        url={kycUrls.aadharFrontUrl}
-                        uploading={uploadingField === 'aadharFrontUrl'}
-                        onUp={handlePhotoUpload}
-                      />
-                      <DocUp
-                        label="आधार कार्ड बैक (Aadhaar Back)"
-                        field="aadharBackUrl"
-                        url={kycUrls.aadharBackUrl}
-                        uploading={uploadingField === 'aadharBackUrl'}
-                        onUp={handlePhotoUpload}
-                      />
-                      <DocUp
-                        label="पैन कार्ड (PAN Card) *"
-                        field="panUrl"
-                        url={kycUrls.panUrl}
-                        uploading={uploadingField === 'panUrl'}
-                        onUp={handlePhotoUpload}
-                      />
-                      <DocUp
-                        label="शिक्षा / स्किल सर्टिफिकेट (Cert)"
-                        field="schoolCert"
-                        url={kycUrls.schoolCert}
-                        uploading={uploadingField === 'schoolCert'}
-                        onUp={handlePhotoUpload}
-                      />
+
+                    {/* PAN Card Block */}
+                    <div className="p-4 sm:p-5 rounded-2xl bg-gradient-to-br from-white via-sky-50/60 to-pink-50/70 border-2 border-pink-200 space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs sm:text-sm font-black uppercase text-slate-900">
+                          पैन कार्ड (PAN Card)
+                        </span>
+                        <AvailabilityTogglePill
+                          hasItem={availability.pan}
+                          onChange={(val) => toggleAvailability('pan', val)}
+                        />
+                      </div>
+                      {availability.pan ? (
+                        <div className="grid sm:grid-cols-2 gap-4 items-start">
+                          <FormInput label="पैन कार्ड नंबर (PAN Number)" name="panNumber" placeholder="ABCDE1234F (Optional)" form={form} />
+                          <DocUp
+                            label="पैन कार्ड फोटो (PAN Card)"
+                            field="panUrl"
+                            url={kycUrls.panUrl}
+                            uploading={uploadingField === 'panUrl'}
+                            onUp={handlePhotoUpload}
+                          />
+                        </div>
+                      ) : (
+                        <SkippedInfoNotice
+                          title="पैन कार्ड अभी नहीं है — फिर भी आप आवेदन सबमिट कर सकते हैं"
+                          onRestore={() => toggleAvailability('pan', true)}
+                        />
+                      )}
+                    </div>
+
+                    {/* Education / Skill Certificate Block */}
+                    <div className="p-4 sm:p-5 rounded-2xl bg-gradient-to-br from-white via-sky-50/60 to-pink-50/70 border-2 border-sky-200 space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs sm:text-sm font-black uppercase text-slate-900">
+                          शिक्षा / स्किल सर्टिफिकेट (Education Certificate)
+                        </span>
+                        <AvailabilityTogglePill
+                          hasItem={availability.certificate}
+                          onChange={(val) => toggleAvailability('certificate', val)}
+                        />
+                      </div>
+                      {availability.certificate ? (
+                        <DocUp
+                          label="शिक्षा / स्किल सर्टिफिकेट (Certificate)"
+                          field="schoolCert"
+                          url={kycUrls.schoolCert}
+                          uploading={uploadingField === 'schoolCert'}
+                          onUp={handlePhotoUpload}
+                        />
+                      ) : (
+                        <SkippedInfoNotice
+                          title="सर्टिफिकेट अभी नहीं है — बिना सर्टिफिकेट के भी Continue होगा"
+                          onRestore={() => toggleAvailability('certificate', true)}
+                        />
+                      )}
                     </div>
                   </div>
 
-                  <div className="bg-emerald-50/80 p-6 sm:p-7 rounded-[24px] border-2 border-emerald-200 space-y-5">
-                    <div className="text-sm font-black uppercase tracking-wider text-emerald-900 flex items-center gap-2">
-                      <Building2 className="w-5 h-5 text-emerald-600" />
-                      <span>जॉब प्रूफ और अनुभव (Work Experience &amp; Job Proof)</span>
+                  <div className="bg-gradient-to-br from-sky-50/95 via-blue-50/70 to-pink-50/95 p-6 sm:p-7 rounded-[24px] border-2 border-pink-200 space-y-5 shadow-[0_8px_22px_-8px_rgba(236,72,153,0.18),0_4px_0_0_rgba(191,219,254,0.45),inset_0_2px_4px_rgba(255,255,255,0.95)]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-sm font-black uppercase tracking-wider text-sky-950 flex items-center gap-2">
+                        <Building2 className="w-5 h-5 text-pink-600" />
+                        <span>जॉब प्रूफ और अनुभव (Work Experience &amp; Job Proof)</span>
+                      </div>
+                      <AvailabilityTogglePill
+                        hasItem={availability.jobProof}
+                        onChange={(val) => toggleAvailability('jobProof', val)}
+                      />
                     </div>
-                    <div className="grid sm:grid-cols-3 gap-4">
-                      <FormInput label="कंपनी का नाम (Company Name)" name="previousCompany" placeholder="e.g. Flipkart / Fresher" form={form} />
-                      <FormInput label="अनुभव (Experience)" name="jobExperienceDuration" placeholder="e.g. 6 Months / 1 Year" form={form} />
-                      <FormInput label="पिछला पद (Role / Designation)" name="previousJobRole" placeholder="e.g. Field Executive" form={form} />
-                    </div>
-                    <DocUp
-                      label="जॉब प्रूफ अपलोड करें (Offer Letter / ID Card / Salary Slip)"
-                      field="jobProofUrl"
-                      url={kycUrls.jobProofUrl}
-                      uploading={uploadingField === 'jobProofUrl'}
-                      onUp={handlePhotoUpload}
-                    />
+                    {availability.jobProof ? (
+                      <>
+                        <div className="grid sm:grid-cols-3 gap-4">
+                          <FormInput label="कंपनी का नाम (Company Name)" name="previousCompany" placeholder="e.g. Flipkart / Fresher" form={form} />
+                          <FormInput label="अनुभव (Experience)" name="jobExperienceDuration" placeholder="e.g. 6 Months / 1 Year" form={form} />
+                          <FormInput label="पिछला पद (Role / Designation)" name="previousJobRole" placeholder="e.g. Field Executive" form={form} />
+                        </div>
+                        <DocUp
+                          label="जॉब प्रूफ अपलोड करें (Offer Letter / ID Card / Salary Slip)"
+                          field="jobProofUrl"
+                          url={kycUrls.jobProofUrl}
+                          uploading={uploadingField === 'jobProofUrl'}
+                          onUp={handlePhotoUpload}
+                        />
+                      </>
+                    ) : (
+                      <SkippedInfoNotice
+                        title="कोई पिछला जॉब प्रूफ / अनुभव नहीं है (Fresher) — फिर भी सबमिट होगा"
+                        onRestore={() => toggleAvailability('jobProof', true)}
+                      />
+                    )}
                   </div>
 
-                  <div className="bg-amber-50 p-5 rounded-2xl border-2 border-amber-200 flex items-start gap-3">
-                    <Landmark className="w-6 h-6 text-amber-600 shrink-0 mt-0.5" />
-                    <p className="text-xs sm:text-sm font-bold text-amber-950 leading-relaxed">
+                  <div className="bg-gradient-to-r from-sky-100/80 via-blue-50 to-pink-100/80 p-5 rounded-2xl border-2 border-sky-200 flex items-start gap-3">
+                    <Landmark className="w-6 h-6 text-pink-600 shrink-0 mt-0.5" />
+                    <p className="text-xs sm:text-sm font-bold text-slate-900 leading-relaxed">
                       बैंक अकाउंट की जानकारी यहां नहीं देनी है — आवेदन और ट्रेनिंग पूरी होने के बाद आप अपने{' '}
-                      <span className="underline font-black">Dashboard</span> में बैंक अकाउंट सुरक्षित जोड़ सकते हैं। सभी KYC दस्तावेज़ Google Cloud Storage में सुरक्षित रहते हैं।
+                      <span className="underline font-black">Dashboard</span> में बैंक अकाउंट सुरक्षित जोड़ सकते हैं। जो डॉक्यूमेंट अभी नहीं हैं उन्हें बाद में भी जोड़ा जा सकता है।
                     </p>
                   </div>
 
@@ -1607,7 +2561,7 @@ function ApplyFormContent() {
                     <button
                       type="button"
                       onClick={() => setCurrentStep(2)}
-                      className="px-7 py-3.5 rounded-2xl bg-slate-100 hover:bg-slate-200 border-2 border-slate-300 text-slate-900 text-xs font-black uppercase tracking-wider"
+                      className="px-7 py-3.5 rounded-2xl bg-gradient-to-r from-sky-100 to-pink-100 hover:from-sky-200 hover:to-pink-200 border-2 border-sky-200 text-slate-900 text-xs font-black uppercase tracking-wider cursor-pointer"
                     >
                       ← Back
                     </button>
@@ -1615,7 +2569,7 @@ function ApplyFormContent() {
                       type="button"
                       disabled={isSubmitting}
                       onClick={handleNext}
-                      className="btn-3d-emerald px-8 sm:px-10 py-4 rounded-2xl text-white text-sm font-black uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer"
+                      className="px-8 sm:px-10 py-4 rounded-2xl bg-gradient-to-r from-sky-500 via-blue-500 to-pink-500 hover:from-sky-600 hover:to-pink-600 text-white border-2 border-white shadow-[0_6px_0_0_rgba(59,130,246,0.35),0_12px_24px_rgba(236,72,153,0.25)] text-sm font-black uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer"
                     >
                       {isSubmitting ? (
                         <>
@@ -2158,7 +3112,7 @@ function ApplyFormContent() {
   );
 }
 
-function FormInput({ label, name, form, type = 'text', placeholder }: any) {
+function FormInput({ label, name, form, type = 'text', placeholder, autoComplete }: any) {
   const errorMessage = form?.formState?.errors?.[name]?.message;
   return (
     <div className="space-y-1.5">
@@ -2166,6 +3120,7 @@ function FormInput({ label, name, form, type = 'text', placeholder }: any) {
       <Input
         {...form.register(name)}
         type={type}
+        autoComplete={autoComplete}
         placeholder={placeholder}
         className={cn(
           'h-14 input-3d-light text-base font-extrabold tracking-wide rounded-2xl px-4',
@@ -2209,7 +3164,7 @@ function DocUp({ label, field, url, uploading, onUp }: any) {
         'p-5 rounded-2xl border-2 border-dashed flex flex-col items-center justify-center text-center gap-2.5 cursor-pointer transition relative overflow-hidden h-40 shadow-sm',
         url
           ? 'bg-emerald-50 border-emerald-400'
-          : 'bg-white border-sky-300 hover:border-sky-500 hover:bg-sky-50/70'
+          : 'bg-gradient-to-br from-sky-50/80 via-white to-pink-50/80 border-sky-300 hover:border-pink-400 hover:bg-pink-50/60'
       )}
     >
       {url ? (
@@ -2229,11 +3184,11 @@ function DocUp({ label, field, url, uploading, onUp }: any) {
         </div>
       ) : (
         <>
-          <div className="w-12 h-12 rounded-2xl bg-sky-100 text-sky-600 flex items-center justify-center border border-sky-200">
+          <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-sky-100 to-pink-100 text-sky-700 flex items-center justify-center border border-sky-200">
             <Upload className="w-6 h-6" />
           </div>
           <p className="text-xs font-black text-slate-800 uppercase px-2 leading-snug">{label}</p>
-          <p className="text-[10px] font-bold text-slate-500">Click to Upload (JPG, PNG, PDF)</p>
+          <p className="text-[10px] font-bold text-pink-700">Click to Upload (JPG, PNG, PDF)</p>
         </>
       )}
       <input type="file" ref={inputRef} className="hidden" accept="image/*,.pdf" onChange={(e) => onUp(e, field)} />
@@ -2256,6 +3211,63 @@ function PayBtn({ icon: Icon, label, active = false, onClick }: any) {
       <Icon className="w-6 h-6" />
       <span className="text-xs uppercase">{label}</span>
     </button>
+  );
+}
+
+function AvailabilityTogglePill({
+  hasItem,
+  onChange,
+}: {
+  hasItem: boolean;
+  onChange: (value: boolean) => void;
+}) {
+  return (
+    <div className="inline-flex items-center rounded-xl bg-gradient-to-r from-sky-100/90 to-pink-100/90 p-1 border border-sky-200 shadow-sm">
+      <button
+        type="button"
+        onClick={() => onChange(true)}
+        className={cn(
+          'px-3 py-1 rounded-lg text-[11px] font-black uppercase transition cursor-pointer flex items-center gap-1',
+          hasItem
+            ? 'bg-gradient-to-r from-sky-500 to-pink-500 text-white shadow-sm'
+            : 'text-slate-700 hover:text-slate-950'
+        )}
+      >
+        <Check className="w-3.5 h-3.5" />
+        <span>मेरे पास है</span>
+      </button>
+      <button
+        type="button"
+        onClick={() => onChange(false)}
+        className={cn(
+          'px-3 py-1 rounded-lg text-[11px] font-black uppercase transition cursor-pointer flex items-center gap-1',
+          !hasItem
+            ? 'bg-pink-600 text-white shadow-sm'
+            : 'text-slate-700 hover:text-slate-950'
+        )}
+      >
+        <X className="w-3.5 h-3.5" />
+        <span>नहीं है</span>
+      </button>
+    </div>
+  );
+}
+
+function SkippedInfoNotice({ title, onRestore }: { title: string; onRestore: () => void }) {
+  return (
+    <div className="p-4 rounded-2xl bg-gradient-to-r from-sky-50 to-pink-50 border-2 border-dashed border-pink-300 flex flex-wrap items-center justify-between gap-3">
+      <div className="flex items-center gap-2.5 text-slate-900">
+        <Info className="w-5 h-5 text-pink-600 shrink-0" />
+        <p className="text-xs sm:text-sm font-black">{title}</p>
+      </div>
+      <button
+        type="button"
+        onClick={onRestore}
+        className="px-3.5 py-1.5 rounded-xl bg-white hover:bg-pink-50 border-2 border-sky-200 text-sky-900 text-[11px] font-black uppercase cursor-pointer"
+      >
+        + अभी जोड़ना है
+      </button>
+    </div>
   );
 }
 

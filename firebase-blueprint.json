@@ -121,15 +121,32 @@
       "type": "object",
       "properties": {
         "uid": { "type": "string" },
+        "name": { "type": "string" },
+        "email": { "type": "string" },
+        "emailVerified": { "type": "boolean" },
+        "phone": { "type": "string" },
+        "phoneVerified": { "type": "boolean" },
+        "authProvider": { "type": "string", "enum": ["google", "phone", "password", "google+phone", "phone+password"] },
+        "authProviders": { "type": "array", "items": { "type": "string" } },
         "candidateId": { "type": "string" },
         "referralId": { "type": "string" },
-        "status": { "type": "string", "enum": ["ACTIVE", "SUSPENDED", "INACTIVE"] },
+        "kycStatus": { "type": "string", "enum": ["Pending", "Verified", "Rejected", "CorrectionRequired"] },
+        "status": { "type": "string", "enum": ["ACTIVE", "SUSPENDED", "INACTIVE", "CandidateAccepted"] },
+        "permissions": {
+          "type": "object",
+          "properties": {
+            "canRefer": { "type": "boolean" },
+            "canWithdraw": { "type": "boolean" },
+            "canAddVendors": { "type": "boolean" }
+          }
+        },
         "walletBalance": { "type": "number" },
         "totalEarnings": { "type": "number" },
         "pendingCommission": { "type": "number" },
         "approvedCommission": { "type": "number" },
         "withdrawnAmount": { "type": "number" },
-        "trainingProgress": { "type": "number" }
+        "trainingProgress": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
       }
     },
     "TrainingCourse": {
@@ -402,10 +419,139 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["eventType", "status", "createdAt"]
+    },
+    "AgentAward": {
+      "title": "Verified Agent Medal & Achievement Award",
+      "description": "Permanent, duplicate-protected verified performance medal or special achievement record (strictly separate from wallet commissions).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "candidateUid": { "type": "string", "maxLength": 128 },
+        "candidateName": { "type": "string", "maxLength": 160 },
+        "candidateId": { "type": "string", "maxLength": 64 },
+        "awardKind": { "type": "string", "enum": ["performance_medal", "special_achievement"] },
+        "awardKey": { "type": "string", "maxLength": 64 },
+        "title": { "type": "string", "maxLength": 120 },
+        "medalTierKey": { "type": "string", "maxLength": 64 },
+        "starLevel": { "type": "number" },
+        "graphicKey": { "type": "string", "maxLength": 64 },
+        "periodKey": { "type": "string", "maxLength": 32 },
+        "periodLabel": { "type": "string", "maxLength": 64 },
+        "scoreAtAward": { "type": "number" },
+        "verifiedVendorsAtAward": { "type": "number" },
+        "verificationRateAtAward": { "type": "number" },
+        "reason": { "type": "string", "maxLength": 600 },
+        "status": { "type": "string", "enum": ["Active", "Pending Review", "Revoked"] },
+        "source": { "type": "string", "enum": ["verified_system", "admin_approved", "admin_manual"] },
+        "awardedAt": { "type": "string", "format": "date-time" },
+        "acknowledged": { "type": "boolean" },
+        "acknowledgedAt": { "type": "string", "format": "date-time" },
+        "revokedReason": { "type": "string", "maxLength": 500 },
+        "revokedBy": { "type": "string", "maxLength": 160 },
+        "revokedAt": { "type": "string", "format": "date-time" },
+        "rewardPaid": { "type": "boolean" },
+        "separateRewardAmount": { "type": "number" }
+      },
+      "required": ["id", "candidateUid", "awardKind", "awardKey", "title", "periodKey", "scoreAtAward", "status", "awardedAt"]
+    },
+    "AwardAuditLog": {
+      "title": "Immutable Award & Revocation Audit Log",
+      "description": "Append-only Admin audit trail for award issuances, approvals, mandatory-reason revocations, and threshold updates.",
+      "type": "object",
+      "properties": {
+        "action": { "type": "string", "enum": ["GRANTED", "APPROVED", "REJECTED", "REVOKED", "CONFIG_UPDATED", "BATCH_EVALUATED"] },
+        "awardId": { "type": "string", "maxLength": 128 },
+        "candidateUid": { "type": "string", "maxLength": 128 },
+        "candidateName": { "type": "string", "maxLength": 160 },
+        "awardTitle": { "type": "string", "maxLength": 120 },
+        "reason": { "type": "string", "maxLength": 1000 },
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "actorEmail": { "type": "string", "maxLength": 160 },
+        "details": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["action", "reason", "actorUid", "createdAt"]
+    },
+    "PwaSettings": {
+      "title": "Admin PWA Installation Settings",
+      "description": "Admin-configurable Progressive Web App metadata, icons, colors, install button visibility, and device guides.",
+      "type": "object",
+      "properties": {
+        "appName": { "type": "string", "maxLength": 80 },
+        "shortName": { "type": "string", "maxLength": 40 },
+        "themeColor": { "type": "string", "maxLength": 20 },
+        "backgroundColor": { "type": "string", "maxLength": 20 },
+        "icon192Url": { "type": "string", "maxLength": 300 },
+        "icon512Url": { "type": "string", "maxLength": 300 },
+        "showInstallButton": { "type": "boolean" },
+        "appVersion": { "type": "string", "maxLength": 32 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "LegalPolicy": {
+      "title": "Admin-Managed Legal Policy",
+      "description": "Live legal policy document with draft/published/unpublished status, version counter, effective date, and automatic website/footer/dashboard distribution.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "slug": { "type": "string", "maxLength": 64 },
+        "title": { "type": "string", "maxLength": 160 },
+        "hindiTitle": { "type": "string", "maxLength": 160 },
+        "category": { "type": "string", "enum": ["core", "financial", "role", "compliance"] },
+        "summary": { "type": "string", "maxLength": 500 },
+        "contentHtml": { "type": "string", "maxLength": 60000 },
+        "draftContentHtml": { "type": "string", "maxLength": 60000 },
+        "status": { "type": "string", "enum": ["Draft", "Published", "Unpublished"] },
+        "version": { "type": "number" },
+        "effectiveDate": { "type": "string", "maxLength": 32 },
+        "lastUpdatedAt": { "type": "string", "format": "date-time" },
+        "publishedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 160 },
+        "audiences": { "type": "array", "items": { "type": "string" } },
+        "showInFooter": { "type": "boolean" },
+        "requireOnRegistration": { "type": "boolean" },
+        "requireOnPaidService": { "type": "boolean" },
+        "displayOrder": { "type": "number" }
+      },
+      "required": ["id", "slug", "title", "status", "version", "effectiveDate"]
+    },
+    "LegalPolicyVersion": {
+      "title": "Immutable Published Policy Version Snapshot",
+      "description": "Permanent archive of every published policy version under legal_policies/{policyId}/versions/{versionId}.",
+      "type": "object",
+      "properties": {
+        "policyId": { "type": "string", "maxLength": 64 },
+        "version": { "type": "number" },
+        "title": { "type": "string", "maxLength": 160 },
+        "contentHtml": { "type": "string", "maxLength": 60000 },
+        "effectiveDate": { "type": "string", "maxLength": 32 },
+        "publishedAt": { "type": "string", "format": "date-time" },
+        "publishedBy": { "type": "string", "maxLength": 160 },
+        "changeNote": { "type": "string", "maxLength": 300 }
+      },
+      "required": ["policyId", "version", "title", "contentHtml", "effectiveDate", "publishedAt"]
+    },
+    "PolicyAcceptance": {
+      "title": "Immutable User Policy Acceptance Record",
+      "description": "Append-only legal consent log storing User ID, Role, Policy ID, Version, Context, and Timestamp.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "userEmail": { "type": "string", "maxLength": 160 },
+        "userName": { "type": "string", "maxLength": 160 },
+        "userRole": { "type": "string", "maxLength": 40 },
+        "policyId": { "type": "string", "maxLength": 64 },
+        "policySlug": { "type": "string", "maxLength": 64 },
+        "policyTitle": { "type": "string", "maxLength": 160 },
+        "policyVersion": { "type": "number" },
+        "context": { "type": "string", "enum": ["registration", "paid_service", "dashboard_consent"] },
+        "acceptedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "userRole", "policyId", "policyVersion", "context", "acceptedAt"]
     }
   },
   "auth": {
-    "providers": ["google.com", "password"]
+    "providers": ["google.com", "password", "phone"]
   },
   "firestore": {
     "/jobs/{jobId}": { "schema": "#/backend/entities/Job", "description": "Global job postings." },
@@ -420,10 +566,15 @@
     "/training_progress/{uid}": { "schema": "#/backend/entities/TrainingProgress", "description": "Persistent per-user training completion summary." },
     "/training_progress/{uid}/videos/{videoId}": { "schema": "#/backend/entities/TrainingVideoProgress", "description": "Per-video resume timestamp and watch count." },
     "/transactions/{txnId}": { "schema": "#/backend/entities/Transaction", "description": "Financial wallet ledger." },
-    "/site_settings/{docId}": { "schema": "#/backend/entities/SiteSupportSettings", "description": "Admin-configurable live contact support, policies, referral commission rules, sequence counter, and payment config." },
+    "/site_settings/{docId}": { "schema": "#/backend/entities/SiteSupportSettings", "description": "Admin-configurable live contact support, policies, PWA settings, referral commission rules, sequence counter, and payment config." },
     "/help_requests/{ticketId}": { "schema": "#/backend/entities/HelpRequest", "description": "Real-time user/agent help center support tickets and admin replies." },
     "/payment_gateways/{gatewayId}": { "schema": "#/backend/entities/PaymentGateway", "description": "Live public payment gateway checkout configs (API secrets stored strictly in system_config/gateway_secrets)." },
     "/refer_id_sync_logs/{logId}": { "schema": "#/backend/entities/ReferIdSyncLog", "description": "Agent Refer ID sync history and status." },
-    "/notebook_clients/{clientId}": { "schema": "#/backend/entities/BusinessDiaryClient", "description": "Agent-isolated Business Diary client entries." }
+    "/notebook_clients/{clientId}": { "schema": "#/backend/entities/BusinessDiaryClient", "description": "Agent-isolated Business Diary client entries." },
+    "/agent_awards/{awardId}": { "schema": "#/backend/entities/AgentAward", "description": "Permanent, duplicate-protected verified performance medals and special achievement awards." },
+    "/award_audit_logs/{logId}": { "schema": "#/backend/entities/AwardAuditLog", "description": "Immutable Admin audit log for award issuances, approvals, revocations, and configuration edits." },
+    "/legal_policies/{policyId}": { "schema": "#/backend/entities/LegalPolicy", "description": "Admin-managed legal policies auto-synced across website, footer, and dashboards." },
+    "/legal_policies/{policyId}/versions/{versionId}": { "schema": "#/backend/entities/LegalPolicyVersion", "description": "Immutable archived snapshots of every published policy version." },
+    "/policy_acceptances/{acceptanceId}": { "schema": "#/backend/entities/PolicyAcceptance", "description": "Immutable audit history of user policy acceptances." }
   }
 }

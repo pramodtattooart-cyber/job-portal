@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useMemo, Suspense } from 'react';
+import { useState, useEffect, useMemo, useCallback, Suspense } from 'react';
 import { useSearchParams, useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { useFirestore, useUser, useDoc, useCollection } from '@/firebase';
@@ -28,6 +28,8 @@ import {
 } from 'lucide-react';
 import { useToast } from '@/hooks/use-toast';
 import { cn } from '@/lib/utils';
+import { PolicyConsentCheckboxes } from '@/components/legal/PolicyConsentCheckboxes';
+import { LegalPolicyRecord, recordPolicyAcceptances } from '@/lib/legal-policies';
 
 interface GatewayDoc {
   id: string;
@@ -73,6 +75,19 @@ function CheckoutContent() {
   const [copiedUpi, setCopiedUpi] = useState(false);
   const [loading, setLoading] = useState(true);
   const [processing, setProcessing] = useState(false);
+  const [policyConsent, setPolicyConsent] = useState<{
+    allAccepted: boolean;
+    acceptedPolicies: LegalPolicyRecord[];
+  }>({ allAccepted: false, acceptedPolicies: [] });
+  const [showConsentError, setShowConsentError] = useState(false);
+
+  const handleConsentChange = useCallback(
+    (state: { allAccepted: boolean; acceptedPolicies: LegalPolicyRecord[] }) => {
+      setPolicyConsent(state);
+      if (state.allAccepted) setShowConsentError(false);
+    },
+    []
+  );
 
   const gatewaysRef = useMemo(() => (db ? collection(db, 'payment_gateways') : null), [db]);
   const { data: rawGateways } = useCollection<GatewayDoc>(gatewaysRef);
@@ -165,6 +180,16 @@ function CheckoutContent() {
   const handlePayNow = async () => {
     if (!user || !db || !selectedPlan || !activeGateway) return;
 
+    if (!policyConsent.allAccepted) {
+      setShowConsentError(true);
+      toast({
+        title: 'पॉलिसी सहमति अनिवार्य है',
+        description: 'भुगतान करने से पहले कृपया सभी आवश्यक रिफंड, कैंसिलेशन और ट्रेनिंग फीस पॉलिसी चेकबॉक्स पर टिक करें।',
+        variant: 'destructive',
+      });
+      return;
+    }
+
     const cleanUtr = utrNumber.trim();
     if (isUpiSelected && effectiveUpiId && cleanUtr.length < 6) {
       toast({
@@ -198,6 +223,18 @@ function CheckoutContent() {
 
     try {
       await addDoc(collection(db, 'transactions'), txnData);
+
+      // Save immutable legal policy acceptance records for this paid service
+      if (policyConsent.acceptedPolicies.length > 0) {
+        await recordPolicyAcceptances(db, {
+          userId: user.uid,
+          userEmail: user.email || '',
+          userName: user.displayName || '',
+          userRole: 'agent',
+          policies: policyConsent.acceptedPolicies,
+          context: 'paid_service',
+        }).catch(() => {});
+      }
 
       const expiryDate = new Date();
       expiryDate.setDate(expiryDate.getDate() + Number(selectedPlan.durationDays || 30));
@@ -532,10 +569,17 @@ function CheckoutContent() {
                 </div>
               </div>
 
+              {/* Mandatory Paid-Service Policy Consent Checkboxes */}
+              <PolicyConsentCheckboxes
+                context="paid_service"
+                onChange={handleConsentChange}
+                showError={showConsentError}
+              />
+
               <Button
-                disabled={!activeGateway || processing}
+                disabled={!activeGateway || processing || !policyConsent.allAccepted}
                 onClick={handlePayNow}
-                className="btn-3d-emerald w-full h-16 text-white font-black uppercase tracking-wider text-base rounded-2xl"
+                className="btn-3d-emerald w-full h-16 text-white font-black uppercase tracking-wider text-base rounded-2xl disabled:opacity-50"
               >
                 {processing ? (
                   <Loader2 className="animate-spin h-7 w-7" />

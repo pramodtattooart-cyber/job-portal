@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { verifyServerRequestAuth } from '@/lib/server-auth';
-import { secondaryFirestore } from '@/lib/firebase-admin';
+import { isSecondaryConfigured, secondaryFirestore } from '@/lib/firebase-admin';
 
 const DUKAANGO_PROFILE_SOURCE_URL = 'https://dukaango.com/vendor-dashboard/profile';
 const REFER_ID_PATTERN = /^[A-Za-z0-9_-]{4,40}$/;
@@ -284,13 +284,7 @@ export async function POST(request: Request) {
   }
 
   // 2) Fallback: Query configured Secondary Firebase Project B by verified unique identifiers ONLY
-  const hasProjectB = Boolean(
-    process.env.SECOND_FIREBASE_PROJECT_ID?.trim() &&
-      process.env.SECOND_FIREBASE_CLIENT_EMAIL?.trim() &&
-      process.env.SECOND_FIREBASE_PRIVATE_KEY?.trim()
-  );
-
-  if (hasProjectB) {
+  if (isSecondaryConfigured()) {
     try {
       const secondaryDb = secondaryFirestore();
       const collections = ['vendor_profiles', 'vendors', 'profiles', 'users'];

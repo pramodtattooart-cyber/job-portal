@@ -34,6 +34,9 @@ import {
   User as UserIcon,
   Link2,
   BookMarked,
+  Trophy,
+  Scale,
+  Smartphone,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Input } from '@/components/ui/input';
@@ -42,6 +45,9 @@ import { useUser, useFirestore, useDoc, useCollection } from '@/firebase';
 import { collection, query, where, doc } from 'firebase/firestore';
 import { useVendorAuth } from '@/hooks/useVendorAuth';
 import { ContactSupportStrip } from '@/components/ContactSupportFooter';
+import { UserProfileButton } from '@/components/UserProfileButton';
+import { BrandLogo } from '@/components/BrandLogo';
+import { InstallAppButton } from '@/components/pwa/InstallAppButton';
 import { isAdminRole, getRoleDisplayLabel } from '@/lib/rbac';
 
 interface DashboardShellProps {
@@ -107,7 +113,7 @@ export function DashboardShell({ children }: DashboardShellProps) {
   }, []);
 
   const isPublicRoute =
-    ['/apply', '/j', '/login', '/admin-login', '/signup', '/terms', '/privacy', '/returns'].some(
+    ['/apply', '/j', '/login', '/admin-login', '/signup', '/terms', '/privacy', '/returns', '/policies', '/offline'].some(
       (p) => pathname.startsWith(p)
     ) || pathname === '/';
 
@@ -217,6 +223,15 @@ export function DashboardShell({ children }: DashboardShellProps) {
       selectedTheme: 'blue',
     },
     {
+      href: '/admin/awards',
+      label: 'AGENT AWARDS & MEDALS',
+      icon: Trophy,
+      badge: 'MEDALS',
+      pastelTile: 'bg-amber-100 text-amber-700 border-amber-200 dark:bg-amber-900/50 dark:text-amber-300 dark:border-amber-700',
+      activeTile: 'bg-amber-600 text-white border-amber-400 shadow-amber-500/30',
+      selectedTheme: 'blue',
+    },
+    {
       href: '/admin/referrals',
       label: 'REFERRAL VENDORS',
       icon: Store,
@@ -257,7 +272,25 @@ export function DashboardShell({ children }: DashboardShellProps) {
       activeTile: 'bg-blue-600 text-white border-blue-400 shadow-blue-500/30',
       selectedTheme: 'blue',
     },
-    { type: 'separator', label: 'POLICIES & SYSTEM', dotColor: 'bg-violet-500' },
+    { type: 'separator', label: 'LEGAL, POLICIES & APP', dotColor: 'bg-violet-500' },
+    {
+      href: '/admin/legal-policies',
+      label: 'LEGAL & POLICY MANAGEMENT',
+      icon: Scale,
+      badge: '12+',
+      pastelTile: 'bg-indigo-100 text-indigo-700 border-indigo-200 dark:bg-indigo-900/50 dark:text-indigo-300 dark:border-indigo-700',
+      activeTile: 'bg-indigo-600 text-white border-indigo-400 shadow-indigo-500/30',
+      selectedTheme: 'blue',
+    },
+    {
+      href: '/admin/pwa-settings',
+      label: 'APP INSTALLATION (PWA)',
+      icon: Smartphone,
+      badge: 'APP',
+      pastelTile: 'bg-sky-100 text-sky-700 border-sky-200 dark:bg-sky-900/50 dark:text-sky-300 dark:border-sky-700',
+      activeTile: 'bg-sky-600 text-white border-sky-400 shadow-sky-500/30',
+      selectedTheme: 'green',
+    },
     {
       href: '/admin/site-content',
       label: 'POLICIES & HELP DESK',
@@ -311,6 +344,14 @@ export function DashboardShell({ children }: DashboardShellProps) {
       pastelTile: 'bg-indigo-100 text-indigo-700 border-indigo-200 dark:bg-indigo-900/50 dark:text-indigo-300 dark:border-indigo-700',
       activeTile: 'bg-blue-600 text-white border-blue-400 shadow-blue-500/30',
       selectedTheme: 'blue',
+    },
+    {
+      href: '/candidate/awards',
+      label: 'MY MEDALS & AWARDS',
+      icon: Trophy,
+      pastelTile: 'bg-amber-100 text-amber-700 border-amber-200 dark:bg-amber-900/50 dark:text-amber-300 dark:border-amber-700',
+      activeTile: 'bg-amber-600 text-white border-amber-400 shadow-amber-500/30',
+      selectedTheme: 'green',
     },
     { type: 'separator', label: 'VENDORS & REFERRALS', dotColor: 'bg-sky-500' },
     {
@@ -406,6 +447,14 @@ export function DashboardShell({ children }: DashboardShellProps) {
     },
     { type: 'separator', label: 'LEGAL & SUPPORT', dotColor: 'bg-teal-500' },
     {
+      href: '/candidate/policies',
+      label: 'LEGAL & POLICIES',
+      icon: Scale,
+      pastelTile: 'bg-indigo-100 text-indigo-700 border-indigo-200 dark:bg-indigo-900/50 dark:text-indigo-300 dark:border-indigo-700',
+      activeTile: 'bg-indigo-600 text-white border-indigo-400 shadow-indigo-500/30',
+      selectedTheme: 'blue',
+    },
+    {
       href: '/help-center',
       label: 'SUPPORT CENTER',
       icon: Headphones,
@@ -434,19 +483,9 @@ export function DashboardShell({ children }: DashboardShellProps) {
         )}
       >
         <div className="flex flex-col flex-1 min-h-0">
-          <div className="sidebar-3d-box rounded-2xl p-3.5 flex items-center justify-between mb-4 shrink-0">
-            <Link href="/" onClick={closeSidebar} className="flex items-center gap-2.5 min-w-0">
-              <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-[#0284C7] via-[#4F46E5] to-[#10B981] flex items-center justify-center shadow-lg border border-white/50 shrink-0">
-                <Gem className="w-5 h-5 text-white rotate-45" />
-              </div>
-              <div className="leading-tight min-w-0">
-                <p className="font-black text-base tracking-tight text-slate-950 dark:text-white uppercase truncate">
-                  DUKAANGO
-                </p>
-                <span className="inline-block mt-0.5 px-2 py-0.5 rounded-md bg-sky-100 dark:bg-sky-900/50 text-sky-700 dark:text-sky-300 text-[10px] font-black tracking-wider uppercase">
-                  JOBCONNECT PRO
-                </span>
-              </div>
+          <div className="sidebar-3d-box rounded-2xl p-2.5 flex items-center justify-between gap-2 mb-4 shrink-0">
+            <Link href="/" onClick={closeSidebar} className="flex items-center min-w-0">
+              <BrandLogo variant="compact" imageClassName="h-9 w-auto" className="border-none shadow-none px-1.5" />
             </Link>
             <button
               onClick={closeSidebar}
@@ -591,19 +630,32 @@ export function DashboardShell({ children }: DashboardShellProps) {
         </div>
 
         <div className="pt-3 border-t-2 border-white/80 dark:border-slate-800 shrink-0">
-          <div className="sidebar-3d-box rounded-2xl p-3 flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-sky-600 to-indigo-700 text-white text-xs font-black flex items-center justify-center shrink-0 shadow-md uppercase">
-              {(profile?.name || currentUser?.ownerName || 'U')[0]}
-            </div>
-            <div className="min-w-0">
+          <Link
+            href="/candidate/profile"
+            onClick={closeSidebar}
+            className="sidebar-3d-box rounded-2xl p-3 flex items-center gap-3 hover:border-sky-300 transition-all"
+          >
+            {profile?.selfieUrl || user?.photoURL ? (
+              <img
+                src={profile?.selfieUrl || user?.photoURL || ''}
+                alt={profile?.name || currentUser?.ownerName || 'Profile'}
+                referrerPolicy="no-referrer"
+                className="w-10 h-10 rounded-xl object-cover shrink-0 shadow-md border-2 border-white"
+              />
+            ) : (
+              <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-sky-600 to-indigo-700 text-white text-xs font-black flex items-center justify-center shrink-0 shadow-md uppercase">
+                {(profile?.name || currentUser?.ownerName || 'U')[0]}
+              </div>
+            )}
+            <div className="min-w-0 flex-1">
               <p className="text-xs font-black text-slate-950 dark:text-white leading-none truncate uppercase">
                 {profile?.name || currentUser?.ownerName || 'Verified User'}
               </p>
               <p className="text-[10px] font-black text-emerald-700 dark:text-emerald-400 mt-1 truncate uppercase">
-                ● {isAdminView ? roleLabel : 'VERIFIED AGENT'}
+                ● {isAdminView ? roleLabel : 'MY PROFILE'}
               </p>
             </div>
-          </div>
+          </Link>
         </div>
       </aside>
 
@@ -620,13 +672,8 @@ export function DashboardShell({ children }: DashboardShellProps) {
               <Menu className="h-6 w-6" />
             </Button>
 
-            <Link href="/" className="flex items-center gap-2 lg:hidden min-w-0">
-              <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-[#0284C7] via-[#4F46E5] to-[#10B981] flex items-center justify-center shrink-0">
-                <Gem className="w-4 h-4 text-white rotate-45" />
-              </div>
-              <span className="font-black text-xs sm:text-sm tracking-tight text-slate-900 dark:text-white uppercase truncate">
-                Dukaango
-              </span>
+            <Link href="/" className="flex items-center lg:hidden min-w-0">
+              <BrandLogo variant="compact" imageClassName="h-7 sm:h-8 w-auto" className="px-1.5 py-0.5" />
             </Link>
 
             <div className="flex-1 hidden md:block min-w-0">
@@ -641,6 +688,7 @@ export function DashboardShell({ children }: DashboardShellProps) {
           </div>
 
           <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+            <InstallAppButton compact />
             {/* Strict Isolation: Only Admin Dashboard shows 'Open Agent Dashboard'. Agent Dashboard NEVER shows any Admin button. */}
             {isAdminView && (
               <Button
@@ -651,20 +699,27 @@ export function DashboardShell({ children }: DashboardShellProps) {
                 Open Agent Dashboard
               </Button>
             )}
-            <div className="hidden md:flex items-center bg-[#EBF5FF] dark:bg-slate-900 p-1 rounded-2xl border-2 border-sky-200 dark:border-slate-700 shadow-inner">
+            <div className="hidden xl:flex items-center bg-[#EBF5FF] dark:bg-slate-900 p-1 rounded-2xl border-2 border-sky-200 dark:border-slate-700 shadow-inner">
               <span className="px-3 py-1.5 rounded-xl text-[10px] font-black uppercase bg-gradient-to-r from-[#0284C7] to-[#10B981] text-white shadow-md">
                 {isAdminView ? 'ADMIN CONTROL' : 'AGENT DASHBOARD'}
               </span>
             </div>
-            {currentUser ? (
-              <Button
-                onClick={logout}
-                variant="ghost"
-                className="h-10 sm:h-11 px-3 sm:px-5 rounded-2xl font-black uppercase text-[10px] tracking-widest text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40"
-              >
-                <LogOut className="h-4 w-4 sm:mr-2" />
-                <span className="hidden sm:inline">Sign Out</span>
-              </Button>
+            {user || currentUser ? (
+              <>
+                <UserProfileButton
+                  fallbackName={profile?.name || currentUser?.ownerName || user?.displayName || ''}
+                  fallbackPhotoUrl={profile?.selfieUrl || user?.photoURL || ''}
+                  skipFirestoreFetch
+                />
+                <Button
+                  onClick={() => logout()}
+                  variant="ghost"
+                  className="h-10 sm:h-11 px-3 sm:px-4 rounded-2xl font-black uppercase text-[10px] tracking-widest text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                >
+                  <LogOut className="h-4 w-4 sm:mr-1.5" />
+                  <span className="hidden sm:inline">Sign Out</span>
+                </Button>
+              </>
             ) : (
               <Button
                 asChild

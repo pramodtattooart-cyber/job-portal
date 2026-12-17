@@ -1,6 +1,6 @@
 'use client';
 
-import React, { createContext, useState, useEffect, useCallback } from 'react';
+import React, { createContext, useState, useEffect, useCallback, useRef } from 'react';
 import { useToast } from '@/hooks/use-toast';
 import { useRouter } from 'next/navigation';
 import { useAuth as useFirebaseAuth, useFirestore } from '@/firebase';
@@ -11,12 +11,17 @@ import {
   onAuthStateChanged,
   GoogleAuthProvider,
   EmailAuthProvider,
+  RecaptchaVerifier,
+  signInWithPhoneNumber,
+  linkWithPhoneNumber,
   linkWithCredential,
   signInWithPopup,
   updatePassword,
   updateProfile,
   sendPasswordResetEmail,
   sendEmailVerification,
+  type ConfirmationResult,
+  type User as FirebaseUser,
 } from 'firebase/auth';
 import { doc, setDoc, getDoc } from 'firebase/firestore';
 import {
@@ -27,7 +32,7 @@ import {
   type PlatformRole,
 } from '@/lib/rbac';
 import {
-  buildCleanAgentId,
+  allocateAtomicAgentAndReferIds,
   ensureAccountIds,
   reserveUniqueReferId,
 } from '@/lib/id-generator';
@@ -37,27 +42,154 @@ import {
   normalizeReferralCode,
   registerCandidateReferralRelationship,
 } from '@/lib/referral-system';
+import { saveBrowserCredentials } from '@/lib/credential-persistence';
 
 export { ADMIN_EMAILS, isAdminEmail };
 
 const SETTINGS_UNLOCKED_KEY = 'dukaango-settings-unlocked';
+
+/**
+ * Normalizes an Indian or international mobile number to E.164 format (e.g. +919876543210).
+ * Returns null if invalid.
+ */
+export function normalizePhoneToE164(raw: string): string | null {
+  const cleaned = String(raw || '').replace(/[\s\-()]/g, '').trim();
+  if (!cleaned) return null;
+  if (cleaned.startsWith('+')) {
+    const digits = cleaned.slice(1).replace(/\D/g, '');
+    if (digits.length >= 10 && digits.length <= 15) return `+${digits}`;
+    return null;
+  }
+  const digitsOnly = cleaned.replace(/\D/g, '');
+  if (digitsOnly.length === 10) return `+91${digitsOnly}`;
+  if (digitsOnly.length === 11 && digitsOnly.startsWith('0')) return `+91${digitsOnly.slice(1)}`;
+  if (digitsOnly.length === 12 && digitsOnly.startsWith('91')) return `+${digitsOnly}`;
+  return null;
+}
+
+function mapPhoneAuthError(error: any): string {
+  const code = error?.code as string | undefined;
+  switch (code) {
+    case 'auth/invalid-phone-number':
+      return 'कृपया सही 10 अंकों का मोबाइल नंबर दर्ज करें (उदाहरण: 9876543210 या +919876543210)।';
+    case 'auth/operation-not-allowed':
+      return 'Firebase Console में Phone Authentication (OTP) सक्षम नहीं है। कृपया Firebase Console -> Authentication -> Sign-in method में Phone को Enable करें।';
+    case 'auth/too-many-requests':
+      return 'बहुत अधिक OTP अनुरोध भेजे गए हैं। कृपया कुछ मिनट बाद पुनः प्रयास करें।';
+    case 'auth/captcha-check-failed':
+    case 'auth/invalid-app-credential':
+      return 'reCAPTCHA सत्यापन विफल रहा। कृपया पेज रीलोड करें या सुनिश्चित करें कि यह डोमेन Firebase Authorized Domains में जुड़ा है।';
+    case 'auth/unauthorized-domain':
+      return 'यह डोमेन Firebase Authentication Authorized Domains में अधिकृत नहीं है। कृपया Firebase Console में इसे जोड़ें।';
+    case 'auth/invalid-verification-code':
+      return 'गलत OTP कोड दर्ज किया गया है। कृपया SMS में आया 6 अंकों का सही OTP डालें।';
+    case 'auth/code-expired':
+      return 'यह OTP समाप्त हो गया है। कृपया नया OTP भेजें (Resend OTP)।';
+    case 'auth/credential-already-in-use':
+    case 'auth/account-exists-with-different-credential':
+      return 'यह मोबाइल नंबर या ईमेल पहले से किसी दूसरे अकाउंट से जुड़ा है। कृपया अपने मौजूदा अकाउंट से Sign In करें।';
+    case 'auth/provider-already-linked':
+      return 'यह मोबाइल नंबर आपके अकाउंट से पहले ही वेरिफाई हो चुका है।';
+    case 'auth/quota-exceeded':
+      return 'SMS OTP कोटा अस्थायी रूप से पूरा हो गया है। कृपया थोड़ी देर बाद प्रयास करें या Google / Email से लॉगिन करें।';
+    default:
+      return error?.message || 'OTP सत्यापन पूरा नहीं हो सका। कृपया दोबारा प्रयास करें।';
+  }
+}
+
+function deriveProviderList(firebaseUser: FirebaseUser, fallback?: string[]): string[] {
+  const ids = new Set<string>(fallback || []);
+  for (const p of firebaseUser.providerData || []) {
+    if (p?.providerId) ids.add(p.providerId);
+  }
+  return Array.from(ids);
+}
+
+function derivePrimaryAuthProvider(providers: string[]): string {
+  const hasGoogle = providers.includes('google.com');
+  const hasPhone = providers.includes('phone');
+  const hasPassword = providers.includes('password');
+  if (hasGoogle && hasPhone) return 'google+phone';
+  if (hasPhone && hasPassword) return 'phone+password';
+  if (hasGoogle) return 'google';
+  if (hasPhone) return 'phone';
+  return 'password';
+}
 
 interface AuthErrorState {
   code?: string;
   message: string;
 }
 
+export interface SendOtpResult {
+  ok: boolean;
+  confirmationResult?: ConfirmationResult;
+  formattedPhone?: string;
+  code?: string;
+  message?: string;
+}
+
+export interface GoogleSignupStartResult {
+  ok: boolean;
+  needsPhoneVerification?: boolean;
+  isNewAccount?: boolean;
+  isAdmin?: boolean;
+  email?: string;
+  displayName?: string;
+  phone?: string;
+  candidateId?: string;
+  referralId?: string;
+  error?: string;
+}
+
+export interface VerifyOtpResult {
+  ok: boolean;
+  alreadyRegistered?: boolean;
+  isNewUser?: boolean;
+  uid?: string;
+  phone?: string;
+  error?: string;
+}
+
+export interface CompleteMobileSignupParams {
+  fullName: string;
+  email: string;
+  password: string;
+  phone: string;
+  referralCode?: string;
+}
+
+export interface CompleteMobileSignupResult {
+  ok: boolean;
+  candidateId?: string;
+  referralId?: string;
+  error?: string;
+}
+
 interface AuthContextType {
   currentUser: any | null;
   loading: boolean;
+  pendingPhoneVerification: boolean;
+  setPendingPhoneVerification: (val: boolean) => void;
   login: (email: string, password: string) => Promise<boolean>;
   signup: (data: any) => Promise<boolean>;
-  signInWithGoogle: (options?: { requireAdmin?: boolean }) => Promise<boolean>;
+  signInWithGoogle: (options?: { requireAdmin?: boolean; referralCode?: string }) => Promise<boolean>;
+  startGoogleAgentSignup: (referralCode?: string) => Promise<GoogleSignupStartResult>;
+  sendPhoneOtp: (rawPhone: string, containerId: string) => Promise<SendOtpResult>;
+  verifyPhoneOtpForLogin: (confirmationResult: ConfirmationResult, otp: string) => Promise<VerifyOtpResult>;
+  verifyPhoneOtpForSignup: (confirmationResult: ConfirmationResult, otp: string) => Promise<VerifyOtpResult>;
+  completeMobileOtpSignup: (params: CompleteMobileSignupParams) => Promise<CompleteMobileSignupResult>;
+  sendLinkPhoneOtp: (rawPhone: string, containerId: string) => Promise<SendOtpResult>;
+  confirmLinkPhoneOtp: (
+    confirmationResult: ConfirmationResult,
+    otp: string,
+    extra?: { fullName?: string; referralCode?: string }
+  ) => Promise<CompleteMobileSignupResult>;
   resetPassword: (email: string) => Promise<boolean>;
   sendVerificationEmail: () => Promise<boolean>;
   refreshSession: () => Promise<boolean>;
   setAdminPassword: (newPassword: string) => Promise<{ ok: boolean; message: string }>;
-  logout: (redirectTo?: string | null) => Promise<void>;
+  logout: (redirectTo?: string | null | unknown) => Promise<void>;
   updateCurrentUser: (updatedData: Partial<any>, showToast?: boolean) => void;
   domainError: string | null;
   authError: AuthErrorState | null;
@@ -71,14 +203,49 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const db = useFirestore();
   const [currentUser, setCurrentUser] = useState<any | null>(null);
   const [loading, setLoading] = useState(true);
+  const [pendingPhoneVerification, setPendingPhoneVerification] = useState(false);
   const [domainError, setDomainError] = useState<string | null>(null);
   const [authError, setAuthError] = useState<AuthErrorState | null>(null);
+  const recaptchaRef = useRef<RecaptchaVerifier | null>(null);
   const { toast } = useToast();
   const router = useRouter();
 
   const clearAuthError = useCallback(() => {
     setAuthError(null);
   }, []);
+
+  const clearRecaptcha = useCallback((containerId?: string) => {
+    if (recaptchaRef.current) {
+      try {
+        recaptchaRef.current.clear();
+      } catch {
+        // Ignore clear errors if DOM already unmounted
+      }
+      recaptchaRef.current = null;
+    }
+    if (containerId && typeof document !== 'undefined') {
+      const el = document.getElementById(containerId);
+      if (el) el.innerHTML = '';
+    }
+  }, []);
+
+  const createRecaptchaVerifier = useCallback(
+    (containerId: string): RecaptchaVerifier => {
+      clearRecaptcha(containerId);
+      const verifier = new RecaptchaVerifier(auth, containerId, {
+        size: 'invisible',
+      });
+      recaptchaRef.current = verifier;
+      return verifier;
+    },
+    [auth, clearRecaptcha]
+  );
+
+  useEffect(() => {
+    return () => {
+      clearRecaptcha();
+    };
+  }, [clearRecaptcha]);
 
   // Real Firebase Auth listener — no guest/local bypasses
   useEffect(() => {
@@ -101,56 +268,116 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               hasAdminClaim,
             });
 
+            const providers = deriveProviderList(firebaseUser);
+            const authProvider = derivePrimaryAuthProvider(providers);
+
             if (db) {
               const docRef = doc(db, 'candidates', firebaseUser.uid);
               const docSnap = await getDoc(docRef);
 
               if (docSnap.exists()) {
                 const firestoreData = docSnap.data();
-                const displayName = firestoreData.name || firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'User';
+                const displayName =
+                  firestoreData.name ||
+                  firebaseUser.displayName ||
+                  firebaseUser.email?.split('@')[0] ||
+                  firebaseUser.phoneNumber ||
+                  'Agent';
 
                 const ensured = await ensureAccountIds(db, {
                   uid: firebaseUser.uid,
                   displayName,
-                  email: firebaseUser.email,
+                  email: firebaseUser.email || firestoreData.email,
                   existingCandidateId: firestoreData.candidateId,
                   existingReferralId: firestoreData.referralId,
                 });
+
+                const resolvedPhone = firebaseUser.phoneNumber || firestoreData.phone || '';
+                const phoneVerified = Boolean(firebaseUser.phoneNumber) || Boolean(firestoreData.phoneVerified && resolvedPhone);
+                const mergedProviders = Array.from(
+                  new Set([...(Array.isArray(firestoreData.authProviders) ? firestoreData.authProviders : []), ...providers])
+                );
+
+                // Keep verified status fields synchronized in Firestore without touching protected fields
+                if (
+                  (firebaseUser.emailVerified && !firestoreData.emailVerified) ||
+                  (firebaseUser.phoneNumber && (!firestoreData.phoneVerified || firestoreData.phone !== firebaseUser.phoneNumber))
+                ) {
+                  await setDoc(
+                    docRef,
+                    {
+                      ...(firebaseUser.email ? { email: firebaseUser.email.toLowerCase() } : {}),
+                      emailVerified: Boolean(firebaseUser.emailVerified),
+                      ...(firebaseUser.phoneNumber
+                        ? { phone: firebaseUser.phoneNumber, phoneVerified: true }
+                        : {}),
+                      authProvider: derivePrimaryAuthProvider(mergedProviders),
+                      authProviders: mergedProviders,
+                      updatedAt: new Date().toISOString(),
+                    },
+                    { merge: true }
+                  ).catch(() => {});
+                }
 
                 setCurrentUser({
                   uid: firebaseUser.uid,
                   id: firebaseUser.uid,
                   role: verifiedRole,
                   emailVerified: Boolean(firebaseUser.emailVerified),
+                  phone: resolvedPhone,
+                  phoneVerified,
+                  authProvider: firestoreData.authProvider || derivePrimaryAuthProvider(mergedProviders),
+                  authProviders: mergedProviders,
                   ownerName: displayName,
                   businessName: firestoreData.businessName || '',
-                  email: firebaseUser.email || '',
-                  status: 'Active',
+                  email: firebaseUser.email || firestoreData.email || '',
+                  status: firestoreData.status || 'ACTIVE',
+                  kycStatus: firestoreData.kycStatus || 'Not Started',
+                  permissions: firestoreData.permissions || {
+                    canRefer: true,
+                    canWithdraw: true,
+                    canAddVendors: true,
+                  },
+                  createdAt: firestoreData.createdAt || firebaseUser.metadata?.creationTime || '',
                   myVendorId: firebaseUser.uid,
                   referralId: ensured.referralId,
                   candidateId: ensured.candidateId,
                 });
               } else {
-                const displayName = firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'User';
+                // Note: For brand-new phone OTP signup mid-flow, wait briefly if user hasn't finished form —
+                // ensureAccountIds still safely generates permanent DG-AGT-... & DG-REF-... IDs once.
+                const displayName =
+                  firebaseUser.displayName ||
+                  firebaseUser.email?.split('@')[0] ||
+                  firebaseUser.phoneNumber ||
+                  'Agent';
                 const ensured = await ensureAccountIds(db, {
                   uid: firebaseUser.uid,
                   displayName,
                   email: firebaseUser.email,
                 });
+                const nowIso = new Date().toISOString();
                 await setDoc(
                   docRef,
                   {
                     uid: firebaseUser.uid,
                     role: verifiedRole,
                     name: displayName,
-                    email: firebaseUser.email || '',
+                    email: (firebaseUser.email || '').toLowerCase(),
+                    emailVerified: Boolean(firebaseUser.emailVerified),
+                    phone: firebaseUser.phoneNumber || '',
+                    phoneVerified: Boolean(firebaseUser.phoneNumber),
+                    authProvider,
+                    authProviders: providers,
                     candidateId: ensured.candidateId,
                     referralId: ensured.referralId,
+                    status: 'ACTIVE',
                     walletBalance: 0,
                     totalEarnings: 0,
                     trainingProgress: 0,
                     kycStatus: 'Not Started',
-                    createdAt: new Date().toISOString(),
+                    createdAt: nowIso,
+                    updatedAt: nowIso,
                   },
                   { merge: true }
                 ).catch(() => {});
@@ -160,9 +387,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                   id: firebaseUser.uid,
                   role: verifiedRole,
                   emailVerified: Boolean(firebaseUser.emailVerified),
+                  phone: firebaseUser.phoneNumber || '',
+                  phoneVerified: Boolean(firebaseUser.phoneNumber),
+                  authProvider,
+                  authProviders: providers,
                   ownerName: displayName,
                   email: firebaseUser.email || '',
-                  status: 'Active',
+                  status: 'ACTIVE',
+                  kycStatus: 'Not Started',
+                  permissions: { canRefer: true, canWithdraw: true, canAddVendors: true },
+                  createdAt: nowIso,
                   myVendorId: firebaseUser.uid,
                   referralId: ensured.referralId,
                   candidateId: ensured.candidateId,
@@ -174,9 +408,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                 id: firebaseUser.uid,
                 role: verifiedRole,
                 emailVerified: Boolean(firebaseUser.emailVerified),
-                ownerName: firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'User',
+                phone: firebaseUser.phoneNumber || '',
+                phoneVerified: Boolean(firebaseUser.phoneNumber),
+                authProvider,
+                authProviders: providers,
+                ownerName: firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'Agent',
                 email: firebaseUser.email || '',
-                status: 'Active',
+                status: 'ACTIVE',
                 myVendorId: firebaseUser.uid,
               });
             }
@@ -184,6 +422,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             if (typeof window !== 'undefined') {
               sessionStorage.removeItem(SETTINGS_UNLOCKED_KEY);
             }
+            setPendingPhoneVerification(false);
             setCurrentUser(null);
           }
         } catch (error) {
@@ -218,46 +457,52 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           emailVerified: Boolean(user.emailVerified),
         });
 
-        if (isAdminEmail(normalizedEmail) && !user.emailVerified) {
-          await sendEmailVerification(user).catch(() => {});
-        }
+        await sendEmailVerification(user).catch(() => {});
 
-        const generatedCandId = buildCleanAgentId();
+        const pair = await allocateAtomicAgentAndReferIds(db, user.uid);
         const nowIso = new Date().toISOString();
 
         const profileData = {
           uid: user.uid,
           role,
-          candidateId: generatedCandId,
-          referralId: '',
+          candidateId: pair.candidateId,
+          referralId: pair.referralId,
           name: cleanName,
           businessName: (data.businessName || '').trim(),
           email: normalizedEmail,
-          phone: (data.phone || '').trim(),
+          emailVerified: Boolean(user.emailVerified),
+          phone: normalizePhoneToE164(data.phone || '') || (data.phone || '').trim(),
+          phoneVerified: false,
+          authProvider: 'password',
+          authProviders: ['password'],
+          status: 'ACTIVE',
           walletBalance: 0,
           totalEarnings: 0,
           trainingProgress: 0,
           kycStatus: 'Not Started',
           createdAt: nowIso,
+          updatedAt: nowIso,
         };
 
-        await setDoc(doc(db, 'candidates', user.uid), profileData);
+        await setDoc(doc(db, 'candidates', user.uid), profileData, { merge: true });
 
         const reserved = await reserveUniqueReferId(db, {
           uid: user.uid,
           displayName: cleanName,
           email: normalizedEmail,
-          candidateId: generatedCandId,
+          candidateId: pair.candidateId,
+          preferredCode: pair.referralId,
         });
-        const generatedRefId = reserved.referId || `JCP${Math.floor(10001 + Math.random() * 89000)}`;
+        const generatedRefId = reserved.referId || pair.referralId;
+        const generatedCandId = reserved.candidateId || pair.candidateId;
 
         const incomingRefCode = normalizeReferralCode(data.referralCode || getStoredPendingReferralCode());
-        if (incomingRefCode && incomingRefCode !== generatedRefId) {
+        if (incomingRefCode && incomingRefCode !== generatedRefId && incomingRefCode !== generatedCandId) {
           await registerCandidateReferralRelationship(db, {
             referredUid: user.uid,
             referredName: cleanName,
             referredEmail: normalizedEmail,
-            referredPhone: (data.phone || '').trim(),
+            referredPhone: profileData.phone,
             referralCode: incomingRefCode,
             registrationCompleted: true,
             profileVerified: false,
@@ -271,22 +516,30 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           id: user.uid,
           role,
           emailVerified: Boolean(user.emailVerified),
+          phone: profileData.phone,
+          phoneVerified: false,
+          authProvider: 'password',
+          authProviders: ['password'],
           ownerName: cleanName,
           businessName: profileData.businessName,
           email: normalizedEmail,
-          status: 'Active',
+          status: 'ACTIVE',
+          kycStatus: 'Not Started',
+          createdAt: nowIso,
           myVendorId: user.uid,
           referralId: generatedRefId,
           candidateId: generatedCandId,
         });
 
+        await saveBrowserCredentials({
+          email: normalizedEmail,
+          password: data.password,
+          name: cleanName,
+        });
+
         toast({
-          title: isAdminEmail(normalizedEmail)
-            ? 'Verification Link Sent to Admin Gmail!'
-            : `Account Created! ID: ${generatedRefId}`,
-          description: isAdminEmail(normalizedEmail)
-            ? 'कृपया अपने Gmail इनबॉक्स में भेजा गया वेरिफिकेशन लिंक क्लिक करें ताकि एडमिन पैनल अनलॉक हो सके।'
-            : `आपका अकाउंट और Refer ID (${generatedRefId}) सफलतापूर्वक बन गया है।`,
+          title: `Account Created! Agent ID: ${generatedCandId}`,
+          description: `आपका स्थायी Agent ID (${generatedCandId}) और Refer ID (${generatedRefId}) लाइव हो गया है।`,
         });
         return true;
       } catch (error: any) {
@@ -317,6 +570,620 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [auth, db, toast]
   );
 
+  // =========================================================================
+  // REAL FIREBASE PHONE AUTH (OTP SEND / VERIFY / SIGNUP / LINK)
+  // =========================================================================
+  const sendPhoneOtp = useCallback(
+    async (rawPhone: string, containerId: string): Promise<SendOtpResult> => {
+      setAuthError(null);
+      const e164 = normalizePhoneToE164(rawPhone);
+      if (!e164) {
+        const msg = 'कृपया सही 10 अंकों का मोबाइल नंबर दर्ज करें (उदाहरण: 9876543210)।';
+        setAuthError({ code: 'auth/invalid-phone-number', message: msg });
+        toast({ title: 'Invalid Mobile Number', description: msg, variant: 'destructive' });
+        return { ok: false, code: 'auth/invalid-phone-number', message: msg };
+      }
+
+      try {
+        const verifier = createRecaptchaVerifier(containerId);
+        const confirmationResult = await signInWithPhoneNumber(auth, e164, verifier);
+        toast({
+          title: 'OTP Sent Successfully',
+          description: `${e164} पर 6 अंकों का वेरिफिकेशन OTP भेज दिया गया है।`,
+        });
+        return { ok: true, confirmationResult, formattedPhone: e164 };
+      } catch (error: any) {
+        clearRecaptcha(containerId);
+        const msg = mapPhoneAuthError(error);
+        setAuthError({ code: error?.code, message: msg });
+        toast({ title: 'OTP Send Failed', description: msg, variant: 'destructive' });
+        return { ok: false, code: error?.code, message: msg };
+      }
+    },
+    [auth, clearRecaptcha, createRecaptchaVerifier, toast]
+  );
+
+  const verifyPhoneOtpForLogin = useCallback(
+    async (confirmationResult: ConfirmationResult, otp: string): Promise<VerifyOtpResult> => {
+      setAuthError(null);
+      const cleanOtp = String(otp || '').replace(/\D/g, '').trim();
+      if (cleanOtp.length < 6) {
+        const msg = 'कृपया 6 अंकों का सही OTP दर्ज करें।';
+        setAuthError({ code: 'auth/invalid-verification-code', message: msg });
+        return { ok: false, error: msg };
+      }
+
+      try {
+        const cred = await confirmationResult.confirm(cleanOtp);
+        const user = cred.user;
+        let isNewUser = false;
+
+        if (db && user) {
+          const docRef = doc(db, 'candidates', user.uid);
+          const snap = await getDoc(docRef);
+          if (!snap.exists()) {
+            isNewUser = true;
+            const pair = await allocateAtomicAgentAndReferIds(db, user.uid);
+            const nowIso = new Date().toISOString();
+            const displayName = user.displayName || `Agent ${String(user.phoneNumber || '').slice(-4)}`;
+            await setDoc(docRef, {
+              uid: user.uid,
+              role: 'agent',
+              name: displayName,
+              phone: user.phoneNumber || '',
+              phoneVerified: true,
+              email: user.email || '',
+              emailVerified: Boolean(user.emailVerified),
+              authProvider: 'phone',
+              authProviders: ['phone'],
+              candidateId: pair.candidateId,
+              referralId: pair.referralId,
+              status: 'ACTIVE',
+              walletBalance: 0,
+              totalEarnings: 0,
+              trainingProgress: 0,
+              kycStatus: 'Not Started',
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            });
+            await reserveUniqueReferId(db, {
+              uid: user.uid,
+              displayName,
+              candidateId: pair.candidateId,
+              preferredCode: pair.referralId,
+            }).catch(() => {});
+          } else {
+            await setDoc(
+              docRef,
+              {
+                phone: user.phoneNumber || snap.data()?.phone || '',
+                phoneVerified: true,
+                updatedAt: new Date().toISOString(),
+              },
+              { merge: true }
+            ).catch(() => {});
+          }
+        }
+
+        toast({
+          title: 'Mobile OTP Verified!',
+          description: 'आप अपने वेरिफाइड मोबाइल नंबर से सफलतापूर्वक लॉगिन हो गए हैं।',
+        });
+        return { ok: true, isNewUser, uid: user.uid, phone: user.phoneNumber || '' };
+      } catch (error: any) {
+        const msg = mapPhoneAuthError(error);
+        setAuthError({ code: error?.code, message: msg });
+        toast({ title: 'OTP Verification Failed', description: msg, variant: 'destructive' });
+        return { ok: false, error: msg };
+      }
+    },
+    [db, toast]
+  );
+
+  const verifyPhoneOtpForSignup = useCallback(
+    async (confirmationResult: ConfirmationResult, otp: string): Promise<VerifyOtpResult> => {
+      setAuthError(null);
+      const cleanOtp = String(otp || '').replace(/\D/g, '').trim();
+      if (cleanOtp.length < 6) {
+        const msg = 'कृपया 6 अंकों का सही OTP दर्ज करें।';
+        setAuthError({ code: 'auth/invalid-verification-code', message: msg });
+        return { ok: false, error: msg };
+      }
+
+      try {
+        setPendingPhoneVerification(true);
+        const cred = await confirmationResult.confirm(cleanOtp);
+        const user = cred.user;
+        let alreadyRegistered = false;
+
+        if (db && user) {
+          const snap = await getDoc(doc(db, 'candidates', user.uid));
+          if (snap.exists() && snap.data()?.candidateId && snap.data()?.email) {
+            alreadyRegistered = true;
+          }
+        }
+
+        if (alreadyRegistered) {
+          setPendingPhoneVerification(false);
+          toast({
+            title: 'Account Already Registered',
+            description: 'यह मोबाइल नंबर पहले से रजिस्टर्ड है। आपको आपके डैशबोर्ड पर ले जाया जा रहा है।',
+          });
+        } else {
+          toast({
+            title: 'Mobile Number Verified!',
+            description: 'अब "Create Account" बटन दबाकर अपना स्थायी Agent ID और Refer ID जनरेट करें।',
+          });
+        }
+
+        return {
+          ok: true,
+          alreadyRegistered,
+          uid: user.uid,
+          phone: user.phoneNumber || '',
+        };
+      } catch (error: any) {
+        setPendingPhoneVerification(false);
+        const msg = mapPhoneAuthError(error);
+        setAuthError({ code: error?.code, message: msg });
+        toast({ title: 'OTP Verification Failed', description: msg, variant: 'destructive' });
+        return { ok: false, error: msg };
+      }
+    },
+    [db, toast]
+  );
+
+  const completeMobileOtpSignup = useCallback(
+    async (params: CompleteMobileSignupParams): Promise<CompleteMobileSignupResult> => {
+      if (!db) return { ok: false, error: 'Database connection unavailable.' };
+      const user = auth.currentUser;
+      if (!user || !user.phoneNumber) {
+        return { ok: false, error: 'कृपया पहले अपना मोबाइल नंबर OTP से वेरिफाई करें।' };
+      }
+
+      setAuthError(null);
+      const cleanName = params.fullName.trim();
+      const normalizedEmail = params.email.trim().toLowerCase();
+      const verifiedPhone = user.phoneNumber;
+
+      try {
+        // Link Email + Password securely onto the phone-verified Firebase Auth user (never store password in Firestore!)
+        const hasPasswordLinked = user.providerData.some((p) => p.providerId === 'password');
+        if (!hasPasswordLinked && normalizedEmail && params.password) {
+          try {
+            const emailCred = EmailAuthProvider.credential(normalizedEmail, params.password);
+            await linkWithCredential(user, emailCred);
+          } catch (linkErr: any) {
+            const code = linkErr?.code as string | undefined;
+            if (code === 'auth/email-already-in-use' || code === 'auth/credential-already-in-use') {
+              // Never auto-merge unverified accounts!
+              const msg =
+                'यह ईमेल पता पहले से किसी दूसरे अकाउंट से जुड़ा है। कृपया दूसरा ईमेल डालें या मौजूदा अकाउंट से लॉगिन करें।';
+              setAuthError({ code, message: msg });
+              toast({ title: 'Email Already Registered', description: msg, variant: 'destructive' });
+              return { ok: false, error: msg };
+            }
+            if (code === 'auth/weak-password') {
+              const msg = 'पासवर्ड कम से कम 6 अक्षरों का होना चाहिए।';
+              setAuthError({ code, message: msg });
+              toast({ title: 'Weak Password', description: msg, variant: 'destructive' });
+              return { ok: false, error: msg };
+            }
+            if (code !== 'auth/provider-already-linked') {
+              throw linkErr;
+            }
+          }
+        }
+
+        if (cleanName) {
+          await updateProfile(user, { displayName: cleanName }).catch(() => {});
+        }
+        if (normalizedEmail && !user.emailVerified) {
+          await sendEmailVerification(user).catch(() => {});
+        }
+
+        const docRef = doc(db, 'candidates', user.uid);
+        const existingSnap = await getDoc(docRef);
+        const existingData = existingSnap.exists() ? existingSnap.data() : null;
+
+        const ensured = await ensureAccountIds(db, {
+          uid: user.uid,
+          displayName: cleanName,
+          email: normalizedEmail,
+          existingCandidateId: existingData?.candidateId,
+          existingReferralId: existingData?.referralId,
+        });
+
+        const nowIso = new Date().toISOString();
+        const role: PlatformRole = resolveAuthoritativeRole({
+          email: normalizedEmail,
+          emailVerified: Boolean(user.emailVerified),
+        });
+        const providers = Array.from(new Set([...deriveProviderList(user), 'phone', 'password']));
+
+        await setDoc(
+          docRef,
+          {
+            uid: user.uid,
+            role,
+            name: cleanName,
+            email: normalizedEmail,
+            emailVerified: Boolean(user.emailVerified),
+            phone: verifiedPhone,
+            phoneVerified: true,
+            authProvider: derivePrimaryAuthProvider(providers),
+            authProviders: providers,
+            ...(existingData?.candidateId ? {} : { candidateId: ensured.candidateId }),
+            ...(existingData?.referralId ? {} : { referralId: ensured.referralId }),
+            status: existingData?.status || 'ACTIVE',
+            walletBalance: existingData?.walletBalance ?? 0,
+            totalEarnings: existingData?.totalEarnings ?? 0,
+            trainingProgress: existingData?.trainingProgress ?? 0,
+            kycStatus: existingData?.kycStatus || 'Not Started',
+            createdAt: existingData?.createdAt || nowIso,
+            updatedAt: nowIso,
+          },
+          { merge: true }
+        );
+
+        const incomingRefCode = normalizeReferralCode(params.referralCode || getStoredPendingReferralCode());
+        if (incomingRefCode && incomingRefCode !== ensured.referralId && incomingRefCode !== ensured.candidateId) {
+          await registerCandidateReferralRelationship(db, {
+            referredUid: user.uid,
+            referredName: cleanName,
+            referredEmail: normalizedEmail,
+            referredPhone: verifiedPhone,
+            referralCode: incomingRefCode,
+            registrationCompleted: true,
+            profileVerified: false,
+            paymentApproved: false,
+          }).catch(() => {});
+          clearStoredPendingReferralCode();
+        }
+
+        setCurrentUser({
+          uid: user.uid,
+          id: user.uid,
+          role,
+          emailVerified: Boolean(user.emailVerified),
+          phone: verifiedPhone,
+          phoneVerified: true,
+          authProvider: derivePrimaryAuthProvider(providers),
+          authProviders: providers,
+          ownerName: cleanName,
+          email: normalizedEmail,
+          status: existingData?.status || 'ACTIVE',
+          kycStatus: existingData?.kycStatus || 'Not Started',
+          createdAt: existingData?.createdAt || nowIso,
+          myVendorId: user.uid,
+          referralId: ensured.referralId,
+          candidateId: ensured.candidateId,
+        });
+        setPendingPhoneVerification(false);
+
+        if (normalizedEmail && params.password) {
+          await saveBrowserCredentials({
+            email: normalizedEmail,
+            password: params.password,
+            name: cleanName,
+          });
+        }
+
+        toast({
+          title: `Agent Account Ready! (${ensured.candidateId})`,
+          description: `आपका स्थायी Agent ID (${ensured.candidateId}) और Refer ID (${ensured.referralId}) लाइव हो गया है।`,
+        });
+
+        return {
+          ok: true,
+          candidateId: ensured.candidateId,
+          referralId: ensured.referralId,
+        };
+      } catch (error: any) {
+        const msg = mapPhoneAuthError(error);
+        setAuthError({ code: error?.code, message: msg });
+        toast({ title: 'Registration Error', description: msg, variant: 'destructive' });
+        return { ok: false, error: msg };
+      }
+    },
+    [auth, db, toast]
+  );
+
+  // =========================================================================
+  // DIRECT 1-CLICK GOOGLE (GMAIL) ACCOUNT CREATION & SIGN-IN
+  // =========================================================================
+  const startGoogleAgentSignup = useCallback(
+    async (referralCode?: string): Promise<GoogleSignupStartResult> => {
+      const provider = new GoogleAuthProvider();
+      provider.setCustomParameters({ prompt: 'select_account' });
+      setDomainError(null);
+      setAuthError(null);
+      setPendingPhoneVerification(false);
+
+      try {
+        const result = await signInWithPopup(auth, provider);
+        const user = result.user;
+        const displayName = user.displayName || user.email?.split('@')[0] || 'Agent';
+        const email = (user.email || '').trim().toLowerCase();
+
+        let existingData: any = null;
+        let candidateId = '';
+        let referralId = '';
+        let isNewAccount = false;
+
+        let hasAdminClaim = false;
+        try {
+          const tokenRes = await user.getIdTokenResult();
+          hasAdminClaim = Boolean(tokenRes?.claims?.admin === true);
+        } catch {
+          hasAdminClaim = false;
+        }
+
+        const role: PlatformRole = resolveAuthoritativeRole({
+          email,
+          emailVerified: Boolean(user.emailVerified),
+          hasAdminClaim,
+        });
+
+        const nowIso = new Date().toISOString();
+
+        if (db && user) {
+          const docRef = doc(db, 'candidates', user.uid);
+          const docSnap = await getDoc(docRef);
+          existingData = docSnap.exists() ? docSnap.data() : null;
+          isNewAccount = !existingData;
+
+          const ensured = await ensureAccountIds(db, {
+            uid: user.uid,
+            displayName: existingData?.name || displayName,
+            email,
+            existingCandidateId: existingData?.candidateId,
+            existingReferralId: existingData?.referralId,
+          });
+          candidateId = ensured.candidateId;
+          referralId = ensured.referralId;
+
+          const providers = deriveProviderList(user, existingData?.authProviders || ['google.com']);
+
+          await setDoc(
+            docRef,
+            {
+              uid: user.uid,
+              role,
+              name: existingData?.name || displayName,
+              email,
+              emailVerified: Boolean(user.emailVerified),
+              phone: user.phoneNumber || existingData?.phone || '',
+              phoneVerified: Boolean(user.phoneNumber) || Boolean(existingData?.phoneVerified && existingData?.phone),
+              authProvider: derivePrimaryAuthProvider(providers),
+              authProviders: providers,
+              ...(existingData?.candidateId ? {} : { candidateId }),
+              ...(existingData?.referralId ? {} : { referralId }),
+              status: existingData?.status || 'ACTIVE',
+              walletBalance: existingData?.walletBalance ?? 0,
+              totalEarnings: existingData?.totalEarnings ?? 0,
+              trainingProgress: existingData?.trainingProgress ?? 0,
+              kycStatus: existingData?.kycStatus || 'Not Started',
+              createdAt: existingData?.createdAt || nowIso,
+              updatedAt: nowIso,
+            },
+            { merge: true }
+          );
+
+          const incomingRefCode = normalizeReferralCode(referralCode || getStoredPendingReferralCode());
+          if (isNewAccount && incomingRefCode && incomingRefCode !== referralId && incomingRefCode !== candidateId) {
+            await registerCandidateReferralRelationship(db, {
+              referredUid: user.uid,
+              referredName: existingData?.name || displayName,
+              referredEmail: email,
+              referredPhone: user.phoneNumber || existingData?.phone || '',
+              referralCode: incomingRefCode,
+              registrationCompleted: true,
+              profileVerified: false,
+              paymentApproved: false,
+            }).catch(() => {});
+            clearStoredPendingReferralCode();
+          }
+
+          setCurrentUser({
+            uid: user.uid,
+            id: user.uid,
+            role,
+            emailVerified: Boolean(user.emailVerified),
+            phone: user.phoneNumber || existingData?.phone || '',
+            phoneVerified: Boolean(user.phoneNumber) || Boolean(existingData?.phoneVerified && existingData?.phone),
+            authProvider: derivePrimaryAuthProvider(providers),
+            authProviders: providers,
+            ownerName: existingData?.name || displayName,
+            businessName: existingData?.businessName || '',
+            email,
+            status: existingData?.status || 'ACTIVE',
+            kycStatus: existingData?.kycStatus || 'Not Started',
+            permissions: existingData?.permissions || {
+              canRefer: true,
+              canWithdraw: true,
+              canAddVendors: true,
+            },
+            createdAt: existingData?.createdAt || nowIso,
+            myVendorId: user.uid,
+            referralId,
+            candidateId,
+          });
+        }
+
+        setPendingPhoneVerification(false);
+        toast({
+          title: isNewAccount
+            ? `Account Created! (${candidateId || 'Active'})`
+            : 'Signed In with Google',
+          description: isNewAccount
+            ? `आपका Google अकाउंट सीधे तैयार हो गया है! Agent ID: ${candidateId} • Refer ID: ${referralId}`
+            : `स्वागत है, ${existingData?.name || displayName}!`,
+        });
+
+        return {
+          ok: true,
+          needsPhoneVerification: false,
+          isNewAccount,
+          isAdmin: isAdminRole(role),
+          email,
+          displayName: existingData?.name || displayName,
+          phone: user.phoneNumber || existingData?.phone || '',
+          candidateId,
+          referralId,
+        };
+      } catch (error: any) {
+        setPendingPhoneVerification(false);
+        const code = error?.code as string | undefined;
+        if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+          return { ok: false };
+        }
+        let msg = 'Google sign-in failed. Please try again.';
+        if (code === 'auth/unauthorized-domain') {
+          const currentDomain = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+          setDomainError(currentDomain);
+          msg = 'यह डोमेन Firebase Authorized Domains में जुड़ा नहीं है। कृपया मोबाइल OTP या Email से रजिस्टर करें।';
+        } else if (code === 'auth/account-exists-with-different-credential') {
+          msg =
+            'यह Gmail पहले से दूसरे लॉगिन तरीके से जुड़ा है। सुरक्षा के लिए पहले अपने मौजूदा अकाउंट से Sign In करें।';
+        }
+        setAuthError({ code, message: msg });
+        toast({ title: 'Google Sign Up Failed', description: msg, variant: 'destructive' });
+        return { ok: false, error: msg };
+      }
+    },
+    [auth, db, toast]
+  );
+
+  const sendLinkPhoneOtp = useCallback(
+    async (rawPhone: string, containerId: string): Promise<SendOtpResult> => {
+      setAuthError(null);
+      const user = auth.currentUser;
+      if (!user) {
+        return { ok: false, message: 'Please sign in with Google first.' };
+      }
+      const e164 = normalizePhoneToE164(rawPhone);
+      if (!e164) {
+        const msg = 'कृपया सही 10 अंकों का मोबाइल नंबर दर्ज करें।';
+        setAuthError({ code: 'auth/invalid-phone-number', message: msg });
+        toast({ title: 'Invalid Mobile Number', description: msg, variant: 'destructive' });
+        return { ok: false, code: 'auth/invalid-phone-number', message: msg };
+      }
+
+      try {
+        const verifier = createRecaptchaVerifier(containerId);
+        const confirmationResult = await linkWithPhoneNumber(user, e164, verifier);
+        toast({
+          title: 'OTP Sent to Your Mobile',
+          description: `${e164} पर 6 अंकों का वेरिफिकेशन OTP भेजा गया है।`,
+        });
+        return { ok: true, confirmationResult, formattedPhone: e164 };
+      } catch (error: any) {
+        clearRecaptcha(containerId);
+        const msg = mapPhoneAuthError(error);
+        setAuthError({ code: error?.code, message: msg });
+        toast({ title: 'OTP Send Failed', description: msg, variant: 'destructive' });
+        return { ok: false, code: error?.code, message: msg };
+      }
+    },
+    [auth, clearRecaptcha, createRecaptchaVerifier, toast]
+  );
+
+  const confirmLinkPhoneOtp = useCallback(
+    async (
+      confirmationResult: ConfirmationResult,
+      otp: string,
+      extra?: { fullName?: string; referralCode?: string }
+    ): Promise<CompleteMobileSignupResult> => {
+      if (!db) return { ok: false, error: 'Database unavailable.' };
+      const cleanOtp = String(otp || '').replace(/\D/g, '').trim();
+      if (cleanOtp.length < 6) {
+        const msg = 'कृपया 6 अंकों का सही OTP दर्ज करें।';
+        setAuthError({ code: 'auth/invalid-verification-code', message: msg });
+        return { ok: false, error: msg };
+      }
+
+      try {
+        const cred = await confirmationResult.confirm(cleanOtp);
+        const user = cred.user;
+        const docRef = doc(db, 'candidates', user.uid);
+        const snap = await getDoc(docRef);
+        const existingData = snap.exists() ? snap.data() : null;
+        const cleanName = (extra?.fullName || existingData?.name || user.displayName || 'Agent').trim();
+        const email = (user.email || existingData?.email || '').toLowerCase();
+
+        const ensured = await ensureAccountIds(db, {
+          uid: user.uid,
+          displayName: cleanName,
+          email,
+          existingCandidateId: existingData?.candidateId,
+          existingReferralId: existingData?.referralId,
+        });
+
+        const providers = Array.from(new Set([...deriveProviderList(user, existingData?.authProviders), 'phone']));
+        const nowIso = new Date().toISOString();
+
+        await setDoc(
+          docRef,
+          {
+            name: cleanName,
+            phone: user.phoneNumber || '',
+            phoneVerified: true,
+            emailVerified: Boolean(user.emailVerified),
+            authProvider: derivePrimaryAuthProvider(providers),
+            authProviders: providers,
+            updatedAt: nowIso,
+          },
+          { merge: true }
+        );
+
+        const incomingRefCode = normalizeReferralCode(extra?.referralCode || getStoredPendingReferralCode());
+        if (incomingRefCode && incomingRefCode !== ensured.referralId && incomingRefCode !== ensured.candidateId) {
+          await registerCandidateReferralRelationship(db, {
+            referredUid: user.uid,
+            referredName: cleanName,
+            referredEmail: email,
+            referredPhone: user.phoneNumber || '',
+            referralCode: incomingRefCode,
+            registrationCompleted: true,
+            profileVerified: false,
+            paymentApproved: false,
+          }).catch(() => {});
+          clearStoredPendingReferralCode();
+        }
+
+        setCurrentUser((prev: any) =>
+          prev
+            ? {
+                ...prev,
+                ownerName: cleanName,
+                phone: user.phoneNumber || '',
+                phoneVerified: true,
+                authProvider: derivePrimaryAuthProvider(providers),
+                authProviders: providers,
+                candidateId: ensured.candidateId,
+                referralId: ensured.referralId,
+              }
+            : prev
+        );
+        setPendingPhoneVerification(false);
+
+        toast({
+          title: `Account Activated! (${ensured.candidateId})`,
+          description: `मोबाइल वेरिफाई हो गया। आपका Agent ID: ${ensured.candidateId} और Refer ID: ${ensured.referralId}`,
+        });
+
+        return { ok: true, candidateId: ensured.candidateId, referralId: ensured.referralId };
+      } catch (error: any) {
+        const msg = mapPhoneAuthError(error);
+        setAuthError({ code: error?.code, message: msg });
+        toast({ title: 'OTP Verification Failed', description: msg, variant: 'destructive' });
+        return { ok: false, error: msg };
+      }
+    },
+    [db, toast]
+  );
+
   const login = useCallback(
     async (email: string, password: string): Promise<boolean> => {
       setAuthError(null);
@@ -332,27 +1199,40 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               emailVerified: Boolean(credential.user.emailVerified),
             });
             const displayName = credential.user.displayName || normalizedEmail.split('@')[0];
-            const cleanCandId = buildCleanAgentId();
+            const pair = await allocateAtomicAgentAndReferIds(db, credential.user.uid);
+            const nowIso = new Date().toISOString();
             await setDoc(docRef, {
               uid: credential.user.uid,
               role,
-              candidateId: cleanCandId,
+              candidateId: pair.candidateId,
+              referralId: pair.referralId,
               name: displayName,
               email: normalizedEmail,
+              emailVerified: Boolean(credential.user.emailVerified),
+              authProvider: 'password',
+              authProviders: ['password'],
+              status: 'ACTIVE',
               walletBalance: 0,
               totalEarnings: 0,
               trainingProgress: 0,
               kycStatus: 'Not Started',
-              createdAt: new Date().toISOString(),
+              createdAt: nowIso,
+              updatedAt: nowIso,
             });
             await reserveUniqueReferId(db, {
               uid: credential.user.uid,
               displayName,
               email: normalizedEmail,
-              candidateId: cleanCandId,
+              candidateId: pair.candidateId,
+              preferredCode: pair.referralId,
             }).catch(() => {});
           }
         }
+        await saveBrowserCredentials({
+          email: normalizedEmail,
+          password,
+          name: credential.user.displayName || normalizedEmail.split('@')[0],
+        });
         toast({ title: 'Login Successful!', description: 'आपका अकाउंट लॉगिन हो गया है।' });
         return true;
       } catch (error: any) {
@@ -440,6 +1320,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               ...prev,
               role: verifiedRole,
               emailVerified: Boolean(user.emailVerified),
+              phone: user.phoneNumber || prev.phone || '',
+              phoneVerified: Boolean(user.phoneNumber) || Boolean(prev.phoneVerified),
             }
           : prev
       );
@@ -500,15 +1382,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const signInWithGoogle = useCallback(
-    async (options?: { requireAdmin?: boolean }): Promise<boolean> => {
+    async (options?: { requireAdmin?: boolean; referralCode?: string }): Promise<boolean> => {
       const provider = new GoogleAuthProvider();
       provider.setCustomParameters({ prompt: 'select_account' });
       setDomainError(null);
       setAuthError(null);
+      setPendingPhoneVerification(false);
 
       try {
         const result = await signInWithPopup(auth, provider);
-        const signedEmail = (result.user.email || '').trim().toLowerCase();
+        const user = result.user;
+        const signedEmail = (user.email || '').trim().toLowerCase();
 
         if (options?.requireAdmin && !isAdminEmail(signedEmail)) {
           await signOut(auth).catch(() => {});
@@ -520,51 +1404,119 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           return false;
         }
 
-        if (db && result.user) {
-          const docRef = doc(db, 'candidates', result.user.uid);
-          const docSnap = await getDoc(docRef);
-          if (!docSnap.exists()) {
-            const role: PlatformRole = resolveAuthoritativeRole({
-              email: result.user.email,
-              emailVerified: Boolean(result.user.emailVerified),
-            });
-            const displayName = result.user.displayName || result.user.email?.split('@')[0] || 'User';
-            const cleanCandId = buildCleanAgentId();
-            await setDoc(docRef, {
-              uid: result.user.uid,
-              role,
-              name: displayName,
-              email: result.user.email || '',
-              candidateId: cleanCandId,
-              kycStatus: 'Not Started',
-              walletBalance: 0,
-              totalEarnings: 0,
-              trainingProgress: 0,
-              createdAt: new Date().toISOString(),
-            });
-            const reservedGoogle = await reserveUniqueReferId(db, {
-              uid: result.user.uid,
-              displayName,
-              email: result.user.email,
-              candidateId: cleanCandId,
-            }).catch(() => ({ ok: false, referId: '' }));
-            const googleRefCode = getStoredPendingReferralCode();
-            if (googleRefCode && googleRefCode !== reservedGoogle?.referId) {
-              await registerCandidateReferralRelationship(db, {
-                referredUid: result.user.uid,
-                referredName: displayName,
-                referredEmail: result.user.email || '',
-                referralCode: googleRefCode,
-                registrationCompleted: true,
-                profileVerified: false,
-                paymentApproved: false,
-              }).catch(() => {});
-              clearStoredPendingReferralCode();
-            }
-          }
+        let isNewAccount = false;
+        let createdCandidateId = '';
+        let createdReferralId = '';
+        let resolvedName = user.displayName || signedEmail.split('@')[0] || 'Agent';
+
+        let hasAdminClaim = false;
+        try {
+          const tokenRes = await user.getIdTokenResult();
+          hasAdminClaim = Boolean(tokenRes?.claims?.admin === true);
+        } catch {
+          hasAdminClaim = false;
         }
 
-        toast({ title: 'Signed In with Google', description: `Welcome, ${result.user.displayName || 'User'}` });
+        const role: PlatformRole = resolveAuthoritativeRole({
+          email: signedEmail,
+          emailVerified: Boolean(user.emailVerified),
+          hasAdminClaim,
+        });
+
+        if (db && user) {
+          const docRef = doc(db, 'candidates', user.uid);
+          const docSnap = await getDoc(docRef);
+          const existingData = docSnap.exists() ? docSnap.data() : null;
+          isNewAccount = !existingData;
+          resolvedName = existingData?.name || resolvedName;
+
+          const ensured = await ensureAccountIds(db, {
+            uid: user.uid,
+            displayName: resolvedName,
+            email: signedEmail,
+            existingCandidateId: existingData?.candidateId,
+            existingReferralId: existingData?.referralId,
+          });
+          createdCandidateId = ensured.candidateId;
+          createdReferralId = ensured.referralId;
+
+          const nowIso = new Date().toISOString();
+          const providers = deriveProviderList(user, existingData?.authProviders || ['google.com']);
+
+          await setDoc(
+            docRef,
+            {
+              uid: user.uid,
+              role,
+              name: resolvedName,
+              email: signedEmail,
+              emailVerified: Boolean(user.emailVerified),
+              phone: user.phoneNumber || existingData?.phone || '',
+              phoneVerified: Boolean(user.phoneNumber) || Boolean(existingData?.phoneVerified && existingData?.phone),
+              authProvider: derivePrimaryAuthProvider(providers),
+              authProviders: providers,
+              ...(existingData?.candidateId ? {} : { candidateId: createdCandidateId }),
+              ...(existingData?.referralId ? {} : { referralId: createdReferralId }),
+              status: existingData?.status || 'ACTIVE',
+              kycStatus: existingData?.kycStatus || 'Not Started',
+              walletBalance: existingData?.walletBalance ?? 0,
+              totalEarnings: existingData?.totalEarnings ?? 0,
+              trainingProgress: existingData?.trainingProgress ?? 0,
+              createdAt: existingData?.createdAt || nowIso,
+              updatedAt: nowIso,
+            },
+            { merge: true }
+          );
+
+          const googleRefCode = normalizeReferralCode(options?.referralCode || getStoredPendingReferralCode());
+          if (isNewAccount && googleRefCode && googleRefCode !== createdReferralId && googleRefCode !== createdCandidateId) {
+            await registerCandidateReferralRelationship(db, {
+              referredUid: user.uid,
+              referredName: resolvedName,
+              referredEmail: signedEmail,
+              referredPhone: user.phoneNumber || '',
+              referralCode: googleRefCode,
+              registrationCompleted: true,
+              profileVerified: false,
+              paymentApproved: false,
+            }).catch(() => {});
+            clearStoredPendingReferralCode();
+          }
+
+          setCurrentUser({
+            uid: user.uid,
+            id: user.uid,
+            role,
+            emailVerified: Boolean(user.emailVerified),
+            phone: user.phoneNumber || existingData?.phone || '',
+            phoneVerified: Boolean(user.phoneNumber) || Boolean(existingData?.phoneVerified && existingData?.phone),
+            authProvider: derivePrimaryAuthProvider(providers),
+            authProviders: providers,
+            ownerName: resolvedName,
+            businessName: existingData?.businessName || '',
+            email: signedEmail,
+            status: existingData?.status || 'ACTIVE',
+            kycStatus: existingData?.kycStatus || 'Not Started',
+            permissions: existingData?.permissions || {
+              canRefer: true,
+              canWithdraw: true,
+              canAddVendors: true,
+            },
+            createdAt: existingData?.createdAt || nowIso,
+            myVendorId: user.uid,
+            referralId: createdReferralId,
+            candidateId: createdCandidateId,
+          });
+        }
+
+        toast({
+          title: isNewAccount
+            ? `Account Created! (${createdCandidateId || 'Active'})`
+            : 'Signed In with Google',
+          description: isNewAccount
+            ? `आपका Google अकाउंट सीधे बन गया है! Agent ID: ${createdCandidateId} • Refer ID: ${createdReferralId}`
+            : `Welcome, ${resolvedName}`,
+        });
         return true;
       } catch (error: any) {
         const code = error?.code as string | undefined;
@@ -575,12 +1527,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           const currentDomain = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
           setDomainError(currentDomain);
           const msg =
-            'इस डोमेन पर Google पॉपअप की जगह ऊपर दिया गया Email और Password लॉगिन इस्तेमाल करें।';
+            'इस डोमेन पर Google पॉपअप की जगह Mobile OTP या Email और Password लॉगिन इस्तेमाल करें।';
           setAuthError({ code, message: msg });
-          toast({ title: 'Email & Password Login Use Karein', description: msg, variant: 'destructive' });
+          toast({ title: 'Use Mobile OTP or Email Login', description: msg, variant: 'destructive' });
+        } else if (code === 'auth/account-exists-with-different-credential') {
+          const msg =
+            'यह Gmail पहले से किसी अन्य साइन-इन तरीके से जुड़ा है। कृपया अपने पहले वाले लॉगिन मेथड से Sign In करें।';
+          setAuthError({ code, message: msg });
+          toast({ title: 'Account Already Exists', description: msg, variant: 'destructive' });
         } else {
-          setAuthError({ code, message: 'Google sign-in failed. Please use Email & Password sign-in above.' });
-          toast({ title: 'Google Sign-In Failed', description: 'Please use Email & Password above.', variant: 'destructive' });
+          setAuthError({ code, message: 'Google sign-in failed. Please try Mobile OTP or Email sign-in.' });
+          toast({
+            title: 'Google Sign-In Failed',
+            description: 'Please try Mobile OTP or Email & Password sign-in.',
+            variant: 'destructive',
+          });
         }
         return false;
       }
@@ -589,25 +1550,33 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const logout = useCallback(
-    async (redirectTo: string | null = '/login') => {
+    async (redirectTo: string | null | unknown = '/login') => {
       try {
         if (typeof window !== 'undefined') {
           sessionStorage.removeItem(SETTINGS_UNLOCKED_KEY);
         }
+        clearRecaptcha();
+        setPendingPhoneVerification(false);
         if (auth.currentUser) {
           await signOut(auth);
         }
         setCurrentUser(null);
         setAuthError(null);
-        if (redirectTo) {
-          router.push(redirectTo);
+        const targetPath =
+          redirectTo === null
+            ? null
+            : typeof redirectTo === 'string' && redirectTo.trim().length > 0
+              ? redirectTo.trim()
+              : '/login';
+        if (targetPath) {
+          router.push(targetPath);
         }
       } catch (error) {
         console.error('Logout error:', error);
         toast({ title: 'Logout Failed', variant: 'destructive' });
       }
     },
-    [auth, router, toast]
+    [auth, clearRecaptcha, router, toast]
   );
 
   const updateCurrentUser = useCallback(
@@ -625,8 +1594,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         });
       }
 
-      // Never allow client-side role self-escalation
-      const { password, role: _ignoredRole, ...rest } = updatedData;
+      // Never allow client-side role/permission/permanent-id tampering
+      const {
+        password: _ignoredPass,
+        role: _ignoredRole,
+        permissions: _ignoredPermissions,
+        ...rest
+      } = updatedData;
       const finalUser = { ...currentUser, ...rest };
       setCurrentUser(finalUser);
 
@@ -647,9 +1621,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       value={{
         currentUser,
         loading,
+        pendingPhoneVerification,
+        setPendingPhoneVerification,
         login,
         signup,
         signInWithGoogle,
+        startGoogleAgentSignup,
+        sendPhoneOtp,
+        verifyPhoneOtpForLogin,
+        verifyPhoneOtpForSignup,
+        completeMobileOtpSignup,
+        sendLinkPhoneOtp,
+        confirmLinkPhoneOtp,
         resetPassword,
         sendVerificationEmail,
         refreshSession,

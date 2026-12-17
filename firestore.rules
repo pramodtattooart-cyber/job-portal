@@ -144,6 +144,104 @@ service cloud.firestore {
              (!('totalEarnings' in incoming) || (incoming.totalEarnings is number && incoming.totalEarnings >= 0 && incoming.totalEarnings <= oldEarnings + 250));
     }
 
+    function isValidVerifiedSystemAwardCreate(awardId, data) {
+      return isValidId(awardId) &&
+             data.candidateUid == request.auth.uid &&
+             data.awardKey is string &&
+             data.awardKey.size() >= 2 &&
+             data.awardKey.size() <= 64 &&
+             !(data.awardKey in ['top_agent_month', 'top_agent_week']) &&
+             data.periodKey is string &&
+             data.periodKey.size() >= 4 &&
+             data.periodKey.size() <= 32 &&
+             awardId == (data.candidateUid + '__' + data.awardKey + '__' + data.periodKey) &&
+             !exists(/databases/$(database)/documents/agent_awards/$(awardId)) &&
+             exists(/databases/$(database)/documents/candidates/$(request.auth.uid)) &&
+             data.awardKind in ['performance_medal', 'special_achievement'] &&
+             data.source == 'verified_system' &&
+             data.status in ['Active', 'Pending Review'] &&
+             data.rewardPaid == false &&
+             data.scoreAtAward is number &&
+             data.scoreAtAward >= 0 &&
+             data.scoreAtAward <= 100 &&
+             data.verifiedVendorsAtAward is int &&
+             data.verifiedVendorsAtAward >= 1 &&
+             data.title is string &&
+             data.title.size() >= 1 &&
+             data.title.size() <= 120 &&
+             data.reason is string &&
+             data.reason.size() >= 5 &&
+             data.reason.size() <= 600;
+    }
+
+    function isValidLegalPolicyDoc(data, policyId) {
+      return isValidId(policyId) &&
+             data.id == policyId &&
+             data.slug is string &&
+             data.slug.size() >= 1 &&
+             data.slug.size() <= 64 &&
+             data.title is string &&
+             data.title.size() >= 1 &&
+             data.title.size() <= 160 &&
+             data.status in ['Draft', 'Published', 'Unpublished'] &&
+             data.version is int &&
+             data.version >= 1 &&
+             data.effectiveDate is string &&
+             data.effectiveDate.size() >= 4 &&
+             data.effectiveDate.size() <= 32 &&
+             isBoundedOptionalString(data, 'hindiTitle', 160) &&
+             isBoundedOptionalString(data, 'summary', 500) &&
+             isBoundedOptionalString(data, 'contentHtml', 60000) &&
+             isBoundedOptionalString(data, 'draftContentHtml', 60000) &&
+             isBoundedOptionalString(data, 'updatedBy', 160) &&
+             (!('audiences' in data) || (data.audiences is list && data.audiences.size() <= 10));
+    }
+
+    function isValidPolicyVersionDoc(data, policyId) {
+      return isValidId(policyId) &&
+             data.policyId == policyId &&
+             data.version is int &&
+             data.version >= 1 &&
+             data.title is string &&
+             data.title.size() >= 1 &&
+             data.title.size() <= 160 &&
+             data.contentHtml is string &&
+             data.contentHtml.size() <= 60000 &&
+             data.effectiveDate is string &&
+             data.effectiveDate.size() >= 4 &&
+             data.effectiveDate.size() <= 32 &&
+             data.publishedAt is string &&
+             data.publishedAt.size() >= 8 &&
+             data.publishedAt.size() <= 64 &&
+             isBoundedOptionalString(data, 'publishedBy', 160) &&
+             isBoundedOptionalString(data, 'changeNote', 300);
+    }
+
+    function isValidPolicyAcceptanceDoc(data) {
+      return data.keys().hasAll(['userId', 'userRole', 'policyId', 'policySlug', 'policyTitle', 'policyVersion', 'context', 'acceptedAt']) &&
+             data.keys().hasOnly(['userId', 'userEmail', 'userName', 'userRole', 'policyId', 'policySlug', 'policyTitle', 'policyVersion', 'context', 'acceptedAt']) &&
+             data.userId == request.auth.uid &&
+             data.userRole is string &&
+             data.userRole.size() >= 1 &&
+             data.userRole.size() <= 40 &&
+             data.policyId is string &&
+             isValidId(data.policyId) &&
+             data.policySlug is string &&
+             data.policySlug.size() >= 1 &&
+             data.policySlug.size() <= 64 &&
+             data.policyTitle is string &&
+             data.policyTitle.size() >= 1 &&
+             data.policyTitle.size() <= 160 &&
+             data.policyVersion is int &&
+             data.policyVersion >= 1 &&
+             data.context in ['registration', 'paid_service', 'dashboard_consent'] &&
+             data.acceptedAt is string &&
+             data.acceptedAt.size() >= 8 &&
+             data.acceptedAt.size() <= 64 &&
+             isBoundedOptionalString(data, 'userEmail', 160) &&
+             isBoundedOptionalString(data, 'userName', 160);
+    }
+
     // =========================================================================
     // 3. ADMIN-ONLY SYSTEM CONFIG & PUBLIC READ-ONLY SITE SETTINGS
     // =========================================================================
@@ -157,6 +255,23 @@ service cloud.firestore {
         isAuthenticated() &&
         request.resource.data.keys().hasOnly(['nextNumber', 'updatedAt']) &&
         request.resource.data.nextNumber == 10002
+      );
+      allow update: if isAdmin() || (
+        isAuthenticated() &&
+        request.resource.data.keys().hasOnly(['nextNumber', 'updatedAt']) &&
+        request.resource.data.nextNumber is int &&
+        resource.data.nextNumber is int &&
+        request.resource.data.nextNumber == resource.data.nextNumber + 1
+      );
+      allow delete: if isAdmin();
+    }
+
+    match /site_settings/agent_id_sequence {
+      allow read: if isAuthenticated();
+      allow create: if isAdmin() || (
+        isAuthenticated() &&
+        request.resource.data.keys().hasOnly(['nextNumber', 'updatedAt']) &&
+        request.resource.data.nextNumber == 100002
       );
       allow update: if isAdmin() || (
         isAuthenticated() &&
@@ -298,13 +413,19 @@ service cloud.firestore {
         isOwner(uid) &&
         notEscalatingRole() &&
         (!('role' in request.resource.data) || request.resource.data.role in ['agent', 'candidate', 'vendor', 'user']) &&
+        (!('status' in request.resource.data) || request.resource.data.status in ['ACTIVE', 'Pending', 'CandidateAccepted']) &&
+        !('permissions' in request.resource.data) &&
         (!('walletBalance' in request.resource.data) || (request.resource.data.walletBalance is number && request.resource.data.walletBalance >= 0 && request.resource.data.walletBalance <= 250)) &&
         (!('totalEarnings' in request.resource.data) || (request.resource.data.totalEarnings is number && request.resource.data.totalEarnings >= 0 && request.resource.data.totalEarnings <= 250))
       ));
       allow update: if isValidId(uid) && (isAdmin() || (
         isOwner(uid) &&
         notEscalatingRole() &&
-        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'approvedCommission', 'withdrawnAmount']) &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'permissions', 'approvedCommission', 'withdrawnAmount']) &&
+        (!('status' in resource.data) || resource.data.status != 'SUSPENDED' || !('status' in request.resource.data) || request.resource.data.status == 'SUSPENDED') &&
+        (!('status' in request.resource.data) || request.resource.data.status in ['ACTIVE', 'Pending', 'CandidateAccepted'] || ('status' in resource.data && request.resource.data.status == resource.data.status)) &&
+        (!('candidateId' in resource.data) || !(resource.data.candidateId is string) || resource.data.candidateId.size() < 4 || !('candidateId' in request.resource.data) || request.resource.data.candidateId == resource.data.candidateId) &&
+        (!('referralId' in resource.data) || !(resource.data.referralId is string) || resource.data.referralId.size() < 4 || !('referralId' in request.resource.data) || request.resource.data.referralId == resource.data.referralId) &&
         (!('referredByUid' in resource.data) || !(resource.data.referredByUid is string) || resource.data.referredByUid == '' || request.resource.data.referredByUid == resource.data.referredByUid) &&
         (!('referredByCode' in resource.data) || !(resource.data.referredByCode is string) || resource.data.referredByCode == '' || request.resource.data.referredByCode == resource.data.referredByCode) &&
         isSafeCandidateWalletUpdate(request.resource.data, resource.data) &&
@@ -555,12 +676,22 @@ service cloud.firestore {
     match /notifications/{id} {
       allow list: if isAdmin() || (isAuthenticated() && (resource == null || resource.data.userId == request.auth.uid));
       allow get: if isValidId(id) && (isAdmin() || (isAuthenticated() && (resource == null || resource.data.userId == request.auth.uid)));
-      allow create: if isValidId(id) && isAdmin();
+      allow create: if isValidId(id) && (isAdmin() || (
+        isAuthenticated() &&
+        request.resource.data.userId == request.auth.uid &&
+        request.resource.data.type == 'award' &&
+        request.resource.data.awardId is string &&
+        isValidId(request.resource.data.awardId) &&
+        exists(/databases/$(database)/documents/agent_awards/$(request.resource.data.awardId)) &&
+        get(/databases/$(database)/documents/agent_awards/$(request.resource.data.awardId)).data.candidateUid == request.auth.uid &&
+        isBoundedOptionalString(request.resource.data, 'title', 160) &&
+        isBoundedOptionalString(request.resource.data, 'description', 650)
+      ));
       allow update: if isValidId(id) && (isAdmin() || (
         isAuthenticated() &&
         resource.data.userId == request.auth.uid &&
         request.resource.data.userId == request.auth.uid &&
-        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'isRead', 'readAt', 'updatedAt'])
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'isRead', 'unread', 'readAt', 'updatedAt'])
       ));
       allow delete: if isValidId(id) && (isAdmin() || (isAuthenticated() && resource.data.userId == request.auth.uid));
     }
@@ -641,6 +772,82 @@ service cloud.firestore {
       allow get: if isValidId(logId) && (isAdmin() || (isAuthenticated() && (resource == null || resource.data.ownerUid == request.auth.uid)));
       allow create: if isValidId(logId) && (isAdmin() || (isAuthenticated() && request.resource.data.ownerUid == request.auth.uid));
       allow update, delete: if isValidId(logId) && isAdmin();
+    }
+
+    // =========================================================================
+    // 9. AGENT MEDAL, TROPHY & ACHIEVEMENT AWARD SYSTEM (STRICT ANTI-TAMPER)
+    // =========================================================================
+    match /agent_awards/{awardId} {
+      allow list: if isAdmin() || (isAuthenticated() && resource.data.candidateUid == request.auth.uid);
+      allow get: if isValidId(awardId) && (isAdmin() || (isAuthenticated() && (resource == null || resource.data.candidateUid == request.auth.uid)));
+      allow create: if isValidId(awardId) && (
+        isAdmin() ||
+        (isAuthenticated() && isValidVerifiedSystemAwardCreate(awardId, request.resource.data))
+      );
+      allow update: if isValidId(awardId) && (
+        (isAdmin() && (
+          request.resource.data.status != 'Revoked' ||
+          (request.resource.data.revokedReason is string && request.resource.data.revokedReason.size() >= 5 && request.resource.data.revokedReason.size() <= 500)
+        )) ||
+        (
+          isAuthenticated() &&
+          resource.data.candidateUid == request.auth.uid &&
+          request.resource.data.candidateUid == request.auth.uid &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['acknowledged', 'acknowledgedAt']) &&
+          request.resource.data.acknowledged == true
+        )
+      );
+      allow delete: if false;
+    }
+
+    match /award_audit_logs/{logId} {
+      allow list, get: if isAdmin();
+      allow create: if isValidId(logId) &&
+                       isAdmin() &&
+                       request.resource.data.action in ['GRANTED', 'APPROVED', 'REJECTED', 'REVOKED', 'CONFIG_UPDATED', 'BATCH_EVALUATED'] &&
+                       request.resource.data.reason is string &&
+                       request.resource.data.reason.size() >= 5 &&
+                       request.resource.data.reason.size() <= 1000 &&
+                       request.resource.data.actorUid == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    // =========================================================================
+    // 10. LEGAL & POLICY MANAGEMENT + IMMUTABLE VERSION & ACCEPTANCE HISTORY
+    // =========================================================================
+    match /legal_policies/{policyId} {
+      allow get: if isValidId(policyId) && (
+        isAdmin() ||
+        (resource != null && resource.data.status == 'Published')
+      );
+      allow list: if isAdmin() || resource.data.status == 'Published';
+      allow create, update: if isValidId(policyId) && isAdmin() && isValidLegalPolicyDoc(request.resource.data, policyId);
+      allow delete: if isValidId(policyId) && isAdmin();
+
+      match /versions/{versionId} {
+        allow get: if isValidId(policyId) && isValidId(versionId) && (
+          isAdmin() ||
+          (exists(/databases/$(database)/documents/legal_policies/$(policyId)) &&
+            get(/databases/$(database)/documents/legal_policies/$(policyId)).data.status == 'Published')
+        );
+        allow list: if isValidId(policyId) && (
+          isAdmin() ||
+          (exists(/databases/$(database)/documents/legal_policies/$(policyId)) &&
+            get(/databases/$(database)/documents/legal_policies/$(policyId)).data.status == 'Published')
+        );
+        allow create: if isValidId(policyId) && isValidId(versionId) && isAdmin() && isValidPolicyVersionDoc(request.resource.data, policyId);
+        allow update, delete: if false;
+      }
+    }
+
+    match /policy_acceptances/{acceptanceId} {
+      allow list: if isAdmin() || (isAuthenticated() && resource.data.userId == request.auth.uid);
+      allow get: if isValidId(acceptanceId) && (
+        isAdmin() ||
+        (isAuthenticated() && (resource == null || resource.data.userId == request.auth.uid))
+      );
+      allow create: if isValidId(acceptanceId) && isAuthenticated() && isValidPolicyAcceptanceDoc(request.resource.data);
+      allow update, delete: if false;
     }
   }
 }

@@ -4,7 +4,6 @@ import { useState, useEffect } from 'react';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import {
-  Diamond,
   ShieldCheck,
   ChevronRight,
   Zap,
@@ -20,7 +19,11 @@ import {
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { useVendorAuth } from '@/hooks/useVendorAuth';
+import { useUser } from '@/firebase';
+import { UserProfileButton } from '@/components/UserProfileButton';
 import { ContactSupportStrip } from '@/components/ContactSupportFooter';
+import { BrandLogo } from '@/components/BrandLogo';
+import { InstallAppButton } from '@/components/pwa/InstallAppButton';
 import { isAdminRole } from '@/lib/rbac';
 import { db } from '@/lib/firebase';
 import { collection, getDocs, limit, query, where } from 'firebase/firestore';
@@ -39,7 +42,9 @@ function parseJobTime(val: unknown): number {
 
 export default function LandingPage() {
   const router = useRouter();
+  const { user } = useUser();
   const { currentUser } = useVendorAuth();
+  const isLoggedIn = Boolean(user || currentUser);
   const [isClient, setIsClient] = useState(false);
   const [publishedJobs, setPublishedJobs] = useState<Job[]>([]);
   const [jobsLoading, setJobsLoading] = useState(true);
@@ -80,37 +85,39 @@ export default function LandingPage() {
   return (
     <div className="min-h-screen bg-gradient-to-b from-slate-50 via-white to-indigo-50/40 dark:from-[#060b16] dark:via-[#091124] dark:to-[#060b16] overflow-x-hidden">
       {/* NAVIGATION */}
-      <nav className="h-20 lg:h-24 border-b-2 border-slate-200 dark:border-slate-800 flex items-center px-4 sm:px-6 lg:px-12 justify-between sticky top-0 bg-white/95 dark:bg-[#091124]/95 backdrop-blur-xl z-50">
-        <div className="flex items-center gap-3 lg:gap-4">
-          <div className="bg-gradient-to-br from-indigo-500 to-blue-700 p-2.5 lg:p-3 rounded-xl rotate-45 shadow-[0_5px_0_0_#1e1b4b,0_12px_20px_-4px_rgba(79,70,229,0.45)] border border-indigo-300/40">
-            <Diamond className="h-5 w-5 lg:h-6 lg:w-6 text-white -rotate-45" />
-          </div>
-          <h1 className="text-lg sm:text-xl lg:text-2xl font-black text-slate-900 dark:text-white uppercase tracking-tighter">
-            JobConnect <span className="text-indigo-600 dark:text-indigo-400">Pro</span>
-          </h1>
-        </div>
-        <div className="flex items-center gap-2 sm:gap-3">
-          {currentUser ? (
-            <Button
-              onClick={() => router.push(isAdminRole(currentUser.role) ? '/admin/dashboard' : '/candidate/dashboard')}
-              className="btn-3d-primary text-white font-black uppercase text-xs tracking-wider h-11 px-5 sm:px-6 rounded-2xl border-0"
-            >
-              Open Dashboard
-            </Button>
+      <nav className="min-h-20 lg:h-24 border-b-2 border-slate-200 dark:border-slate-800 flex items-center px-3 sm:px-6 lg:px-12 py-2 justify-between gap-2 sticky top-0 bg-white/95 dark:bg-[#091124]/95 backdrop-blur-xl z-50">
+        <Link href="/" className="flex items-center gap-2 shrink-0" aria-label="Dukaango Job Hub Home">
+          <BrandLogo variant="full" imageClassName="h-9 sm:h-11 lg:h-12 w-auto" />
+        </Link>
+        <div className="flex items-center gap-1.5 sm:gap-2.5 flex-wrap justify-end">
+          <InstallAppButton />
+          {isLoggedIn ? (
+            <>
+              <Button
+                onClick={() => router.push(isAdminRole(currentUser?.role) ? '/admin/dashboard' : '/candidate/dashboard')}
+                className="btn-3d-primary text-white font-black uppercase text-xs tracking-wider h-10 sm:h-11 px-3 sm:px-5 rounded-2xl border-0"
+              >
+                <span className="hidden sm:inline">Open Dashboard</span>
+                <span className="sm:hidden">Dashboard</span>
+              </Button>
+              <UserProfileButton />
+            </>
           ) : (
             <>
               <Button
                 variant="outline"
                 onClick={() => router.push('/login')}
-                className="sidebar-3d-box font-black uppercase text-xs tracking-wider text-slate-900 dark:text-white h-11 px-4 sm:px-6 rounded-2xl"
+                className="sidebar-3d-box font-black uppercase text-xs tracking-wider text-slate-900 dark:text-white h-10 sm:h-11 px-3 sm:px-5 rounded-2xl"
               >
-                <LogIn className="h-4 w-4 mr-1.5" /> Sign In
+                <LogIn className="h-4 w-4 sm:mr-1.5" />
+                <span className="hidden xs:inline sm:inline">Sign In</span>
               </Button>
               <Button
                 onClick={() => router.push('/signup')}
-                className="btn-3d-primary text-white font-black uppercase text-xs tracking-wider h-11 px-4 sm:px-6 rounded-2xl border-0"
+                className="btn-3d-primary text-white font-black uppercase text-xs tracking-wider h-10 sm:h-11 px-3 sm:px-5 rounded-2xl border-0"
               >
-                <UserPlus className="h-4 w-4 mr-1.5" /> Sign Up
+                <UserPlus className="h-4 w-4 sm:mr-1.5" />
+                <span className="hidden xs:inline sm:inline">Sign Up</span>
               </Button>
             </>
           )}
@@ -230,66 +237,64 @@ export default function LandingPage() {
               {publishedJobs.length === 1 && featuredJob ? (
                 <Link
                   href={`/apply/form?jobId=${encodeURIComponent(featuredJob.id)}`}
-                  className="block max-w-4xl mx-auto box-3d-sky rounded-[32px] overflow-hidden group transition-transform duration-200 hover:-translate-y-1"
+                  className="block max-w-4xl mx-auto box-3d-sky rounded-[32px] overflow-hidden group transition-transform duration-200 hover:-translate-y-1 bg-white"
                 >
-                  <div className="grid grid-cols-1 md:grid-cols-12 items-stretch">
-                    <div className="md:col-span-5 relative min-h-[240px] sm:min-h-[280px] bg-white overflow-hidden">
-                      {featuredJob.posterUrl || featuredJob.bannerUrl || featuredJob.photoUrl ? (
-                        <img
-                          src={featuredJob.posterUrl || featuredJob.bannerUrl || featuredJob.photoUrl}
-                          alt={featuredJob.title}
-                          referrerPolicy="no-referrer"
-                          className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-300"
-                        />
-                      ) : (
-                        <div className="h-full w-full bg-gradient-to-br from-sky-200 via-indigo-100 to-emerald-100 flex flex-col items-center justify-center p-6 text-center gap-2">
-                          <Briefcase className="h-14 w-14 text-sky-700" />
-                          <span className="text-xs font-black uppercase tracking-wider text-sky-900">
-                            Official Job Poster
-                          </span>
-                        </div>
-                      )}
-                    </div>
-                    <div className="md:col-span-7 p-6 sm:p-8 flex flex-col justify-between gap-5 bg-white/85">
-                      <div className="space-y-3">
-                        <div className="flex flex-wrap items-center gap-2 text-xs font-extrabold text-slate-600">
-                          <span className="text-emerald-700">Live Hiring</span>
-                          <span aria-hidden="true">·</span>
-                          <span className="inline-flex items-center gap-1 text-indigo-700">
-                            <Building2 className="h-3.5 w-3.5" /> {featuredJob.companyName || 'Dukaango Partner'}
-                          </span>
-                        </div>
-                        <h4 className="text-2xl sm:text-3xl font-black text-slate-950 tracking-tight leading-tight">
-                          {featuredJob.title}
-                        </h4>
-                        {featuredJob.description && (
-                          <p className="text-sm font-semibold text-slate-600 line-clamp-2 leading-relaxed">
-                            {featuredJob.description}
-                          </p>
-                        )}
-                        <div className="flex flex-wrap gap-2.5 pt-1">
-                          <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-black text-emerald-800 tabular-nums">
-                            <IndianRupee className="h-3.5 w-3.5" />
-                            ₹{Number(featuredJob.salaryMin || 0).toLocaleString('en-IN')} – ₹{Number(featuredJob.salaryMax || 0).toLocaleString('en-IN')}
-                          </span>
-                          <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-50 border border-sky-200 text-xs font-black text-sky-800">
-                            <MapPin className="h-3.5 w-3.5" />
-                            {featuredJob.location || 'Pan India'}
-                          </span>
-                        </div>
-                      </div>
-
-                      <div className="pt-2">
-                        <span className="btn-3d-primary inline-flex items-center justify-center w-full sm:w-auto h-12 px-7 rounded-2xl text-white font-black uppercase tracking-wider text-xs">
-                          Apply Now — Open Form <ChevronRight className="ml-2 h-4 w-4 group-hover:translate-x-1 transition-transform" />
+                  <div className="w-full bg-white overflow-hidden">
+                    {featuredJob.posterUrl || featuredJob.bannerUrl || featuredJob.photoUrl ? (
+                      <img
+                        src={featuredJob.posterUrl || featuredJob.bannerUrl || featuredJob.photoUrl}
+                        alt={featuredJob.title}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-auto block object-contain transition-transform duration-300 group-hover:scale-[1.01]"
+                      />
+                    ) : (
+                      <div className="min-h-[280px] w-full bg-gradient-to-br from-sky-200 via-indigo-100 to-emerald-100 flex flex-col items-center justify-center p-8 text-center gap-2">
+                        <Briefcase className="h-14 w-14 text-sky-700" />
+                        <span className="text-xs font-black uppercase tracking-wider text-sky-900">
+                          Official Job Poster
                         </span>
                       </div>
+                    )}
+                  </div>
+                  <div className="p-5 sm:p-7 flex flex-col md:flex-row md:items-center justify-between gap-4 bg-white border-t border-sky-100">
+                    <div className="space-y-2 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2 text-xs font-extrabold text-slate-600">
+                        <span className="text-emerald-700">Live Hiring</span>
+                        <span aria-hidden="true">·</span>
+                        <span className="inline-flex items-center gap-1 text-indigo-700">
+                          <Building2 className="h-3.5 w-3.5" /> {featuredJob.companyName || 'Dukaango Partner'}
+                        </span>
+                      </div>
+                      <h4 className="text-xl sm:text-2xl font-black text-slate-950 tracking-tight leading-tight">
+                        {featuredJob.title}
+                      </h4>
+                      {featuredJob.description && (
+                        <p className="text-xs sm:text-sm font-semibold text-slate-600 line-clamp-2 leading-relaxed">
+                          {featuredJob.description}
+                        </p>
+                      )}
+                      <div className="flex flex-wrap gap-2 pt-0.5">
+                        <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-black text-emerald-800 tabular-nums">
+                          <IndianRupee className="h-3.5 w-3.5" />
+                          ₹{Number(featuredJob.salaryMin || 0).toLocaleString('en-IN')} – ₹{Number(featuredJob.salaryMax || 0).toLocaleString('en-IN')}
+                        </span>
+                        <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-sky-50 border border-sky-200 text-xs font-black text-sky-800">
+                          <MapPin className="h-3.5 w-3.5" />
+                          {featuredJob.location || 'Pan India'}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="shrink-0">
+                      <span className="btn-3d-primary inline-flex items-center justify-center w-full md:w-auto h-12 px-7 rounded-2xl text-white font-black uppercase tracking-wider text-xs whitespace-nowrap">
+                        Apply Now — Open Form <ChevronRight className="ml-2 h-4 w-4 group-hover:translate-x-1 transition-transform" />
+                      </span>
                     </div>
                   </div>
                 </Link>
               ) : (
                 <div
-                  className={`grid grid-cols-1 ${publishedJobs.length === 2 ? 'md:grid-cols-2 max-w-4xl mx-auto' : 'md:grid-cols-2 lg:grid-cols-3'} gap-6`}
+                  className={`grid grid-cols-1 ${publishedJobs.length === 2 ? 'md:grid-cols-2 max-w-5xl mx-auto' : 'md:grid-cols-2'} gap-6 items-start`}
                 >
                   {publishedJobs.slice(0, 6).map((job, idx) => {
                     const posterSrc = job.posterUrl || job.bannerUrl || job.photoUrl || '';
@@ -298,18 +303,18 @@ export default function LandingPage() {
                       <Link
                         key={job.id}
                         href={`/apply/form?jobId=${encodeURIComponent(job.id)}`}
-                        className={`${cardTone} rounded-[28px] overflow-hidden flex flex-col group transition-transform duration-200 hover:-translate-y-1`}
+                        className={`${cardTone} rounded-[28px] overflow-hidden flex flex-col group transition-transform duration-200 hover:-translate-y-1 bg-white`}
                       >
-                        <div className="relative aspect-[16/10] w-full bg-white overflow-hidden">
+                        <div className="w-full bg-white overflow-hidden">
                           {posterSrc ? (
                             <img
                               src={posterSrc}
                               alt={job.title}
                               referrerPolicy="no-referrer"
-                              className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-300"
+                              className="w-full h-auto block object-contain group-hover:scale-[1.01] transition-transform duration-300"
                             />
                           ) : (
-                            <div className="h-full w-full bg-gradient-to-br from-sky-200 via-indigo-100 to-emerald-100 flex flex-col items-center justify-center p-4 text-center gap-1.5">
+                            <div className="min-h-[220px] w-full bg-gradient-to-br from-sky-200 via-indigo-100 to-emerald-100 flex flex-col items-center justify-center p-4 text-center gap-1.5">
                               <Briefcase className="h-11 w-11 text-sky-700" />
                               <span className="text-[11px] font-black uppercase tracking-wider text-sky-900">
                                 Official Job Poster
@@ -317,15 +322,15 @@ export default function LandingPage() {
                             </div>
                           )}
                         </div>
-                        <div className="p-5 flex-1 flex flex-col justify-between gap-4 bg-white/90">
-                          <div className="space-y-2">
+                        <div className="p-5 flex-1 flex flex-col justify-between gap-3.5 bg-white border-t border-slate-100">
+                          <div className="space-y-1.5">
                             <p className="text-xs font-extrabold text-indigo-700 truncate">
                               {job.companyName || 'Dukaango Partner'} · {job.jobType || 'Full Time'}
                             </p>
                             <h4 className="text-lg sm:text-xl font-black text-slate-950 leading-snug line-clamp-2">
                               {job.title}
                             </h4>
-                            <div className="flex flex-wrap gap-2 text-xs font-bold text-slate-700 pt-1">
+                            <div className="flex flex-wrap gap-2 text-xs font-bold text-slate-700 pt-0.5">
                               <span className="inline-flex items-center gap-1 text-emerald-700 font-black tabular-nums">
                                 <IndianRupee className="h-3.5 w-3.5" />
                                 ₹{Number(job.salaryMin || 0).toLocaleString('en-IN')}–₹{Number(job.salaryMax || 0).toLocaleString('en-IN')}
@@ -410,12 +415,10 @@ export default function LandingPage() {
         <div className="max-w-7xl mx-auto space-y-8">
           <ContactSupportStrip />
           <div className="flex flex-col md:flex-row justify-between items-center gap-6 pt-4 border-t border-slate-200 dark:border-slate-800">
-            <div className="flex items-center gap-3">
-              <div className="bg-slate-900 dark:bg-indigo-600 p-2 rounded-lg rotate-45 shadow-md">
-                <Diamond className="h-4 w-4 text-white -rotate-45" />
-              </div>
+            <div className="flex flex-wrap items-center gap-3">
+              <BrandLogo variant="compact" imageClassName="h-8 w-auto" />
               <p className="text-xs font-black uppercase text-slate-700 dark:text-slate-300 tracking-wider">
-                © {new Date().getFullYear()} Dukaango JobConnect Pro • Live Production Platform
+                © {new Date().getFullYear()} Dukaango Job Hub • JobConnect Pro
               </p>
             </div>
 

@@ -714,9 +714,9 @@ curl_close($ch);`;
                   </div>
                   {availableReferralIds.length > 0 && (
                     <div className="flex flex-wrap gap-1.5 pt-0.5">
-                      {availableReferralIds.slice(0, 5).map((item) => (
+                      {availableReferralIds.slice(0, 5).map((item, idx) => (
                         <button
-                          key={`${item.uid}-${item.code}`}
+                          key={`preview-${item.uid || 'cand'}-${item.code || 'ref'}-${idx}`}
                           type="button"
                           onClick={() => {
                             setSelectedPreviewRefId(item.code);
@@ -985,9 +985,9 @@ curl_close($ch);`;
 
                   {availableReferralIds.length > 0 && (
                     <div className="flex flex-wrap gap-2 pt-1">
-                      {availableReferralIds.slice(0, 6).map((item) => (
+                      {availableReferralIds.slice(0, 6).map((item, idx) => (
                         <button
-                          key={`${item.uid}-${item.code}`}
+                          key={`test-${item.uid || 'cand'}-${item.code || 'ref'}-${idx}`}
                           type="button"
                           onClick={() => setTestReferralId(item.code)}
                           className="px-3 py-1.5 rounded-xl bg-indigo-100 hover:bg-indigo-200 text-indigo-950 border-2 border-indigo-300 font-black text-[11px] uppercase cursor-pointer shadow-[0_2px_0_0_#818cf8]"

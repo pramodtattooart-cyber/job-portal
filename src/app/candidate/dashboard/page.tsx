@@ -47,8 +47,10 @@ import {
   IndianRupee,
   ArrowUpRight,
   Users,
+  Mail,
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
+import { useVendorAuth } from '@/hooks/useVendorAuth';
 import { useDoc, useFirestore, useUser, useCollection } from '@/firebase';
 import { doc, collection, query, where, addDoc, increment, updateDoc, setDoc, getDoc, limit } from 'firebase/firestore';
 import { cn } from '@/lib/utils';
@@ -67,6 +69,7 @@ import {
   getBusinessTypeForCategory,
   type BusinessCategoryFilter,
 } from '@/lib/business-categories';
+import { MyMedalsSection } from '@/components/awards/MyMedalsSection';
 
 function isVendorVerified(status?: string): boolean {
   const s = String(status || '').toUpperCase();
@@ -84,8 +87,10 @@ function parseDateMs(val: any): number {
 
 export default function CandidateDashboard() {
   const { user: authUser } = useUser();
+  const { sendVerificationEmail } = useVendorAuth();
   const db = useFirestore();
   const { toast } = useToast();
+  const [sendingEmailVerify, setSendingEmailVerify] = useState(false);
 
   const profileRef = useMemo(() => (db && authUser ? doc(db, 'candidates', authUser.uid) : null), [db, authUser]);
   const { data: profile, loading: profileLoading } = useDoc<any>(profileRef);
@@ -806,8 +811,32 @@ export default function CandidateDashboard() {
       ? `${'•'.repeat(Math.max(4, savedAccountNumber.length - 4))}${savedAccountNumber.slice(-4)}`
       : savedAccountNumber;
 
+  const isAccountSuspended = String(profile?.status || '').toUpperCase() === 'SUSPENDED';
+  const agentPhone = profile?.phone || authUser?.phoneNumber || '';
+  const isPhoneVerified = Boolean(authUser?.phoneNumber) || Boolean(profile?.phoneVerified && agentPhone);
+  const agentEmail = profile?.email || authUser?.email || '';
+  const isEmailVerified = Boolean(authUser?.emailVerified) || Boolean(profile?.emailVerified);
+
+  const handleResendEmailVerification = async () => {
+    setSendingEmailVerify(true);
+    await sendVerificationEmail();
+    setSendingEmailVerify(false);
+  };
+
   return (
     <div className="space-y-6 sm:space-y-8 animate-in slide-in-from-bottom-8 duration-700">
+      {isAccountSuspended && (
+        <div className="rounded-3xl bg-rose-50 border-2 border-rose-300 p-5 flex items-start gap-3 text-rose-900 shadow-sm">
+          <AlertCircle className="w-6 h-6 shrink-0 text-rose-600 mt-0.5" />
+          <div>
+            <p className="text-sm font-black uppercase tracking-wide">Account Suspended by Admin</p>
+            <p className="text-xs font-bold text-rose-800 mt-0.5">
+              आपका एजेंट अकाउंट एडमिन द्वारा अस्थायी रूप से सस्पेंड किया गया है। सहायता के लिए Help Center से संपर्क करें।
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Personalized 3D Welcome Banner with Agent Name + Referral/Vendor ID */}
       <div className="box-3d-global bg-white px-5 sm:px-8 py-6 rounded-3xl flex flex-col lg:flex-row lg:items-center justify-between gap-5">
         <div className="flex items-center gap-4 sm:gap-5">
@@ -815,8 +844,15 @@ export default function CandidateDashboard() {
             <UserCheck className="w-7 h-7 sm:w-8 sm:h-8 text-white" />
           </div>
           <div>
-            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-black uppercase tracking-widest">
-              <Activity className="w-3 h-3" /> Active Agent Account
+            <span
+              className={cn(
+                'inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-widest',
+                isAccountSuspended
+                  ? 'bg-rose-100 text-rose-800'
+                  : 'bg-emerald-100 text-emerald-800'
+              )}
+            >
+              <Activity className="w-3 h-3" /> {isAccountSuspended ? 'Account Suspended' : 'Active Agent Account'}
             </span>
             <h1 className="text-2xl sm:text-3xl lg:text-4xl font-black tracking-tight text-slate-900 mt-1.5 uppercase">
               WELCOME, {agentDisplayName}!
@@ -905,22 +941,28 @@ export default function CandidateDashboard() {
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-              <Button
-                type="button"
-                disabled={creatingReferId}
-                onClick={handleCreateCleanReferId}
-                className="h-11 px-4 rounded-xl bg-white hover:bg-emerald-50 text-emerald-800 border-2 border-emerald-300 font-black text-xs shadow-sm whitespace-nowrap"
-              >
-                {creatingReferId ? (
-                  <>
-                    <Loader2 className="w-4 h-4 mr-1.5 animate-spin" /> Creating ID...
-                  </>
-                ) : (
-                  <>
-                    <ShieldCheck className="w-4 h-4 mr-1.5" /> Create Fresh ID
-                  </>
-                )}
-              </Button>
+              {!profile?.referralId ? (
+                <Button
+                  type="button"
+                  disabled={creatingReferId}
+                  onClick={handleCreateCleanReferId}
+                  className="h-11 px-4 rounded-xl bg-white hover:bg-emerald-50 text-emerald-800 border-2 border-emerald-300 font-black text-xs shadow-sm whitespace-nowrap"
+                >
+                  {creatingReferId ? (
+                    <>
+                      <Loader2 className="w-4 h-4 mr-1.5 animate-spin" /> Generating...
+                    </>
+                  ) : (
+                    <>
+                      <ShieldCheck className="w-4 h-4 mr-1.5" /> Generate Permanent ID
+                    </>
+                  )}
+                </Button>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 h-11 px-4 rounded-xl bg-emerald-50 border-2 border-emerald-200 text-emerald-800 font-black text-xs whitespace-nowrap">
+                  <Lock className="w-3.5 h-3.5" /> Permanent ID Locked
+                </span>
+              )}
               <Button
                 type="button"
                 disabled={syncingReferId}
@@ -940,49 +982,60 @@ export default function CandidateDashboard() {
             </div>
           </div>
 
-          {/* BIG & BOLD REFER ID SPOTLIGHT BANNER */}
+          {/* BIG & BOLD PERMANENT AGENT ID & REFER ID SPOTLIGHT BANNER */}
           <div className="rounded-3xl bg-gradient-to-r from-white via-sky-50 to-emerald-50 border-2 border-indigo-300 p-5 sm:p-7 shadow-md flex flex-col lg:flex-row lg:items-center justify-between gap-5">
-            <div className="space-y-1.5 min-w-0">
-              <p className="text-xs sm:text-sm font-black uppercase tracking-[0.2em] text-indigo-700">
-                Your Official Refer ID (रेफर आईडी)
-              </p>
-              <div className="flex flex-wrap items-baseline gap-3">
-                <span className="text-3xl sm:text-4xl lg:text-5xl font-mono font-black tracking-[0.14em] text-slate-950 break-all select-all tabular-nums leading-tight">
-                  {referralCode || 'PENDING'}
-                </span>
+            <div className="space-y-2 min-w-0">
+              <div className="flex flex-wrap items-center gap-4">
+                <div>
+                  <p className="text-[11px] font-black uppercase tracking-[0.18em] text-indigo-700">
+                    Permanent Refer ID (रेफर आईडी)
+                  </p>
+                  <p className="text-3xl sm:text-4xl font-mono font-black tracking-[0.12em] text-slate-950 break-all select-all tabular-nums leading-tight">
+                    {referralCode || 'PENDING'}
+                  </p>
+                </div>
+                <div className="pl-0 sm:pl-4 sm:border-l-2 border-indigo-200">
+                  <p className="text-[11px] font-black uppercase tracking-[0.18em] text-sky-700">
+                    Permanent Agent ID (एजेंट आईडी)
+                  </p>
+                  <p className="text-xl sm:text-2xl font-mono font-black tracking-[0.1em] text-indigo-800 break-all select-all tabular-nums leading-tight">
+                    {agentUniqueId}
+                  </p>
+                </div>
               </div>
               <p className="text-xs sm:text-sm font-semibold text-slate-600">
-                इस Refer ID को कॉपी करके दूसरी वेबसाइट या वेंडर को दें — हर नया वेंडर तुरंत आपके डैशबोर्ड पर दिखाई देगा।
+                दोनों IDs स्थायी और यूनिक हैं — अपना Refer ID या Referral Link शेयर करके हर योग्य रेफरल पर कमीशन कमाएं।
               </p>
             </div>
 
-            <div className="flex flex-wrap sm:flex-nowrap items-center gap-3 shrink-0">
+            <div className="flex flex-wrap sm:flex-nowrap items-center gap-2.5 shrink-0">
               <Button
                 type="button"
                 onClick={() => handleCopyId(referralCode, 'Refer ID')}
-                className="h-13 px-6 rounded-2xl bg-gradient-to-r from-indigo-600 via-blue-600 to-sky-600 hover:from-indigo-700 hover:to-sky-700 text-white font-black text-sm shadow-lg whitespace-nowrap"
+                className="h-12 px-5 rounded-2xl bg-gradient-to-r from-indigo-600 via-blue-600 to-sky-600 hover:from-indigo-700 hover:to-sky-700 text-white font-black text-xs sm:text-sm shadow-lg whitespace-nowrap"
               >
                 {copiedReferId ? (
                   <>
-                    <Check className="w-5 h-5 mr-2" /> Copied!
+                    <Check className="w-4 h-4 mr-1.5" /> Copied!
                   </>
                 ) : (
                   <>
-                    <Copy className="w-5 h-5 mr-2" /> Copy Refer ID
+                    <Copy className="w-4 h-4 mr-1.5" /> Copy Refer ID
                   </>
                 )}
               </Button>
               <Button
-                asChild
-                variant="outline"
-                className="h-13 px-5 rounded-2xl bg-white hover:bg-indigo-50 text-indigo-800 border-2 border-indigo-200 font-black text-sm whitespace-nowrap"
+                type="button"
+                onClick={handleShareReferralLink}
+                className="h-12 px-5 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs sm:text-sm shadow-md whitespace-nowrap"
               >
-                <Link href="/candidate/profile">Edit Profile &amp; ID</Link>
+                <Share2 className="w-4 h-4 mr-1.5" /> Share Referral Link
               </Button>
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
+          {/* COMPLETE 8-FIELD AGENT PROFILE SUMMARY GRID */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
             <div className="rounded-2xl bg-white/95 border border-sky-200 p-4 flex items-start gap-3">
               <div className="w-10 h-10 rounded-xl bg-sky-100 text-sky-700 flex items-center justify-center shrink-0">
                 <UserCheck className="w-5 h-5 stroke-[2.5]" />
@@ -999,20 +1052,70 @@ export default function CandidateDashboard() {
               </div>
               <div className="min-w-0">
                 <p className="text-[11px] font-bold text-slate-500">Agent ID</p>
-                <p className="text-base font-mono font-black text-indigo-800 truncate mt-0.5 tabular-nums">
+                <p className="text-sm font-mono font-black text-indigo-800 truncate mt-0.5 tabular-nums">
                   {agentUniqueId}
                 </p>
               </div>
             </div>
 
-            <div className="rounded-2xl bg-white/95 border border-purple-200 p-4 flex items-start gap-3">
-              <div className="w-10 h-10 rounded-xl bg-purple-100 text-purple-700 flex items-center justify-center shrink-0">
-                <Activity className="w-5 h-5 stroke-[2.5]" />
+            <div className="rounded-2xl bg-white/95 border border-emerald-200 p-4 flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
+                <Hash className="w-5 h-5 stroke-[2.5]" />
               </div>
               <div className="min-w-0">
-                <p className="text-[11px] font-bold text-slate-500">Referral Status</p>
-                <p className="text-sm font-black text-slate-900 mt-0.5">
-                  {stageUnlocked ? 'Active & Verified' : 'Active · KYC Pending'}
+                <p className="text-[11px] font-bold text-slate-500">Refer ID</p>
+                <p className="text-sm font-mono font-black text-emerald-800 truncate mt-0.5 tabular-nums">
+                  {referralCode || 'PENDING'}
+                </p>
+              </div>
+            </div>
+
+            <div className="rounded-2xl bg-white/95 border border-teal-200 p-4 flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-teal-100 text-teal-700 flex items-center justify-center shrink-0">
+                <Phone className="w-5 h-5 stroke-[2.5]" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center justify-between gap-1">
+                  <p className="text-[11px] font-bold text-slate-500">Mobile Number</p>
+                  <span
+                    className={cn(
+                      'text-[9px] font-black uppercase px-1.5 py-0.5 rounded',
+                      isPhoneVerified ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'
+                    )}
+                  >
+                    {isPhoneVerified ? 'Verified ✓' : 'Unverified'}
+                  </span>
+                </div>
+                <p className="text-sm font-black text-slate-900 truncate mt-0.5 tabular-nums">
+                  {agentPhone || 'Not Added'}
+                </p>
+              </div>
+            </div>
+
+            <div className="rounded-2xl bg-white/95 border border-blue-200 p-4 flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-blue-100 text-blue-700 flex items-center justify-center shrink-0">
+                <Mail className="w-5 h-5 stroke-[2.5]" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center justify-between gap-1">
+                  <p className="text-[11px] font-bold text-slate-500">Email Address</p>
+                  {isEmailVerified ? (
+                    <span className="text-[9px] font-black uppercase px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800">
+                      Verified ✓
+                    </span>
+                  ) : agentEmail ? (
+                    <button
+                      type="button"
+                      disabled={sendingEmailVerify}
+                      onClick={handleResendEmailVerification}
+                      className="text-[9px] font-black uppercase px-1.5 py-0.5 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 cursor-pointer"
+                    >
+                      {sendingEmailVerify ? 'Sending...' : 'Verify'}
+                    </button>
+                  ) : null}
+                </div>
+                <p className="text-xs font-black text-slate-900 truncate mt-0.5">
+                  {agentEmail || 'Not Added'}
                 </p>
               </div>
             </div>
@@ -1027,13 +1130,40 @@ export default function CandidateDashboard() {
               </div>
             </div>
 
-            <div className="rounded-2xl bg-white/95 border border-teal-200 p-4 flex items-start gap-3">
-              <div className="w-10 h-10 rounded-xl bg-teal-100 text-teal-700 flex items-center justify-center shrink-0">
-                <Clock className="w-5 h-5 stroke-[2.5]" />
+            <div className="rounded-2xl bg-white/95 border border-purple-200 p-4 flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-purple-100 text-purple-700 flex items-center justify-center shrink-0">
+                <Activity className="w-5 h-5 stroke-[2.5]" />
               </div>
               <div className="min-w-0">
-                <p className="text-[11px] font-bold text-slate-500">Last Sync</p>
-                <p className="text-sm font-black text-slate-900 mt-0.5 truncate tabular-nums">{lastSyncDateText}</p>
+                <p className="text-[11px] font-bold text-slate-500">Account Status</p>
+                <p
+                  className={cn(
+                    'text-sm font-black mt-0.5',
+                    isAccountSuspended
+                      ? 'text-rose-700'
+                      : stageUnlocked
+                        ? 'text-emerald-700'
+                        : 'text-slate-900'
+                  )}
+                >
+                  {isAccountSuspended
+                    ? 'Suspended'
+                    : stageUnlocked
+                      ? 'Active & Verified'
+                      : 'Active · KYC Pending'}
+                </p>
+              </div>
+            </div>
+
+            <div className="rounded-2xl bg-white/95 border border-emerald-300 p-4 flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
+                <IndianRupee className="w-5 h-5 stroke-[2.5]" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-[11px] font-bold text-slate-500">Referral Earnings</p>
+                <p className="text-base font-black text-emerald-700 mt-0.5 tabular-nums">
+                  ₹{referralMetrics.approvedAmount.toLocaleString('en-IN')}
+                </p>
               </div>
             </div>
           </div>
@@ -1059,6 +1189,9 @@ export default function CandidateDashboard() {
           )}
         </CardContent>
       </Card>
+
+      {/* MY MEDALS & ACHIEVEMENTS */}
+      <MyMedalsSection compact profileOverride={profile} vendorsOverride={vendors} />
 
       {/* CANDIDATE REFERRAL & ₹200 COMMISSION HUB */}
       <Card className="box-3d-emerald rounded-3xl overflow-hidden border-2 border-emerald-200/90">
