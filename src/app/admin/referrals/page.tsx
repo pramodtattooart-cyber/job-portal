@@ -34,6 +34,7 @@ import { useFirestore, useCollection, useUser } from '@/firebase';
 import { collection, query, limit, doc, updateDoc, increment } from 'firebase/firestore';
 import { cn } from '@/lib/utils';
 import { useToast } from '@/hooks/use-toast';
+import { resolveVendorSubscription } from '@/lib/vendor-subscription';
 
 function parseDateMs(val: any): number {
   if (!val) return 0;
@@ -67,6 +68,7 @@ export default function AdminReferralManagement() {
   const { data: candidates, loading: candLoading } = useCollection<any>(candidatesQuery);
 
   const [activeTab, setActiveTab] = useState<'vendors' | 'agents'>('vendors');
+  const [subscriptionFilter, setSubscriptionFilter] = useState<'all' | 'subscribed' | 'without_subscription'>('all');
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedVendor, setSelectedVendor] = useState<any | null>(null);
   const [updatingId, setUpdatingId] = useState<string | null>(null);
@@ -85,9 +87,12 @@ export default function AdminReferralManagement() {
       (a, b) => parseDateMs(b.createdAt) - parseDateMs(a.createdAt)
     );
     const term = searchTerm.trim().toLowerCase();
-    if (!term) return list;
-    return list.filter((v) =>
-      [
+    return list.filter((v) => {
+      const subInfo = resolveVendorSubscription(v);
+      if (subscriptionFilter === 'subscribed' && !subInfo.hasSubscription) return false;
+      if (subscriptionFilter === 'without_subscription' && subInfo.hasSubscription) return false;
+      if (!term) return true;
+      return [
         v.shopName,
         v.name,
         v.ownerName,
@@ -98,11 +103,13 @@ export default function AdminReferralManagement() {
         v.referredByName,
         v.sourceWebsite,
         v.externalVendorId,
+        subInfo.label,
+        subInfo.planName,
       ]
         .filter(Boolean)
-        .some((f) => String(f).toLowerCase().includes(term))
-    );
-  }, [rawVendors, searchTerm]);
+        .some((f) => String(f).toLowerCase().includes(term));
+    });
+  }, [rawVendors, searchTerm, subscriptionFilter]);
 
   const agentSummary = useMemo(() => {
     const counts = new Map<string, { total: number; verified: number; external: number; commission: number }>();
@@ -138,6 +145,8 @@ export default function AdminReferralManagement() {
     const list = rawVendors || [];
     const externalCount = list.filter((v) => v.syncedFromExternal).length;
     const verifiedCount = list.filter((v) => isVerifiedStatus(v.status)).length;
+    const subscribedCount = list.filter((v) => resolveVendorSubscription(v).hasSubscription).length;
+    const withoutSubCount = list.length - subscribedCount;
     const totalCommission = list.reduce(
       (s, v) => s + (isVerifiedStatus(v.status) ? Number(v.commission || 0) : 0),
       0
@@ -146,6 +155,8 @@ export default function AdminReferralManagement() {
       totalVendors: list.length,
       externalCount,
       verifiedCount,
+      subscribedCount,
+      withoutSubCount,
       totalCommission,
     };
   }, [rawVendors]);
@@ -201,12 +212,16 @@ export default function AdminReferralManagement() {
       'Referral ID Used',
       'Referred By Agent',
       'Source Website',
+      'Subscription Status',
+      'Subscription Plan',
+      'Subscription Amount',
       'Status',
       'Commission',
       'Date',
     ];
     const rows = sortedVendors.map((v) => {
       const agent = candidateMap.get(v.candidateUid);
+      const subInfo = resolveVendorSubscription(v);
       return [
         `"${String(v.shopName || v.name || '').replace(/"/g, '""')}"`,
         `"${String(v.ownerName || '').replace(/"/g, '""')}"`,
@@ -217,6 +232,9 @@ export default function AdminReferralManagement() {
         `"${String(v.referredByCode || v.referredByWorkerId || '').replace(/"/g, '""')}"`,
         `"${String(v.referredByName || agent?.name || '').replace(/"/g, '""')}"`,
         `"${String(v.sourceWebsite || 'Direct Portal').replace(/"/g, '""')}"`,
+        `"${subInfo.label}"`,
+        `"${String(subInfo.planName).replace(/"/g, '""')}"`,
+        subInfo.amount,
         `"${String(v.status || 'Pending').replace(/"/g, '""')}"`,
         Number(v.commission || 0),
         v.createdAt ? new Date(parseDateMs(v.createdAt)).toLocaleDateString('en-IN') : '',
@@ -328,6 +346,47 @@ export default function AdminReferralManagement() {
               />
             </div>
           </div>
+          {activeTab === 'vendors' && (
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant={subscriptionFilter === 'all' ? 'default' : 'outline'}
+                onClick={() => setSubscriptionFilter('all')}
+                className="rounded-xl text-[10px] font-black uppercase h-8"
+              >
+                All ({stats.totalVendors})
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant={subscriptionFilter === 'subscribed' ? 'default' : 'outline'}
+                onClick={() => setSubscriptionFilter('subscribed')}
+                className={cn(
+                  'rounded-xl text-[10px] font-black uppercase h-8',
+                  subscriptionFilter === 'subscribed'
+                    ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                    : 'border-emerald-200 text-emerald-700 bg-emerald-50/50'
+                )}
+              >
+                With Subscription ({stats.subscribedCount})
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant={subscriptionFilter === 'without_subscription' ? 'default' : 'outline'}
+                onClick={() => setSubscriptionFilter('without_subscription')}
+                className={cn(
+                  'rounded-xl text-[10px] font-black uppercase h-8',
+                  subscriptionFilter === 'without_subscription'
+                    ? 'bg-orange-600 hover:bg-orange-700 text-white'
+                    : 'border-orange-200 text-orange-700 bg-orange-50/50'
+                )}
+              >
+                Without Subscription ({stats.withoutSubCount})
+              </Button>
+            </div>
+          )}
         </CardHeader>
 
         <CardContent className="p-0">
@@ -372,6 +431,7 @@ export default function AdminReferralManagement() {
                       const verified = isVerifiedStatus(v.status);
                       const rejected = String(v.status || '').toUpperCase() === 'REJECTED';
                       const shop = v.shopName || v.name || 'Vendor';
+                      const subInfo = resolveVendorSubscription(v);
                       return (
                         <TableRow key={v.id} className="hover:bg-slate-50/60 border-slate-100">
                           <TableCell className="px-6 py-5">
@@ -383,12 +443,23 @@ export default function AdminReferralManagement() {
                                     <Globe className="h-2.5 w-2.5 mr-1" /> External
                                   </Badge>
                                 )}
+                                <Badge
+                                  className={cn(
+                                    'border-none text-[9px] font-black uppercase',
+                                    subInfo.hasSubscription
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : 'bg-orange-100 text-orange-800'
+                                  )}
+                                >
+                                  {subInfo.label}
+                                </Badge>
                               </div>
                               {v.ownerName && v.ownerName !== shop && (
                                 <p className="text-xs font-bold text-slate-700">Owner: {v.ownerName}</p>
                               )}
                               <p className="text-[10px] font-bold text-slate-500 uppercase">
                                 {v.sourceWebsite || 'Direct Portal'} • {v.category || 'Vendor'}
+                                {subInfo.hasSubscription && subInfo.planName ? ` • ${subInfo.planName}` : ''}
                               </p>
                             </div>
                           </TableCell>
@@ -414,18 +485,32 @@ export default function AdminReferralManagement() {
                             </p>
                           </TableCell>
                           <TableCell className="text-center">
-                            <Badge
-                              className={cn(
-                                'rounded-full px-3 py-1 font-black text-[9px] uppercase border-none',
-                                verified
-                                  ? 'bg-emerald-100 text-emerald-700'
-                                  : rejected
-                                  ? 'bg-rose-100 text-rose-700'
-                                  : 'bg-amber-100 text-amber-700'
-                              )}
-                            >
-                              {v.status || 'Pending'}
-                            </Badge>
+                            <div className="flex flex-col items-center gap-1">
+                              <Badge
+                                className={cn(
+                                  'rounded-full px-3 py-1 font-black text-[9px] uppercase border-none',
+                                  verified
+                                    ? 'bg-emerald-100 text-emerald-700'
+                                    : rejected
+                                    ? 'bg-rose-100 text-rose-700'
+                                    : 'bg-amber-100 text-amber-700'
+                                )}
+                              >
+                                {v.status || 'Pending'}
+                              </Badge>
+                              <span
+                                className={cn(
+                                  'text-[10px] font-black uppercase',
+                                  subInfo.hasSubscription ? 'text-emerald-700' : 'text-orange-700'
+                                )}
+                              >
+                                {subInfo.hasSubscription
+                                  ? subInfo.amount > 0
+                                    ? `Subscribed (₹${subInfo.amount.toLocaleString('en-IN')})`
+                                    : 'Subscribed'
+                                  : 'No Subscription'}
+                              </span>
+                            </div>
                             <p className="text-xs font-black text-emerald-600 mt-1">
                               ₹{Number(v.commission || 0).toLocaleString('en-IN')}
                             </p>
@@ -549,7 +634,14 @@ export default function AdminReferralManagement() {
                   ['Referred By Agent', selectedVendor.referredByName || candidateMap.get(selectedVendor.candidateUid)?.name],
                   ['Source Website', selectedVendor.sourceWebsite || 'Direct Portal'],
                   ['External Vendor ID', selectedVendor.externalVendorId],
-                  ['Plan', selectedVendor.planName],
+                  ['Subscription Status', resolveVendorSubscription(selectedVendor).label],
+                  ['Subscription Plan', resolveVendorSubscription(selectedVendor).planName],
+                  [
+                    'Subscription Amount',
+                    resolveVendorSubscription(selectedVendor).amount > 0
+                      ? `₹ ${resolveVendorSubscription(selectedVendor).amount.toLocaleString('en-IN')}`
+                      : '₹ 0 (Free)',
+                  ],
                   ['City', selectedVendor.city],
                   ['District', selectedVendor.district],
                   ['State', selectedVendor.state],

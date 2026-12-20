@@ -55,6 +55,10 @@ export default function nextConfig(phase: string): NextConfig {
         '.git/**',
       ],
     },
+    onDemandEntries: {
+      maxInactiveAge: 15 * 1000,
+      pagesBufferLength: 2,
+    },
     experimental: {
       webpackMemoryOptimizations: true,
       webpackBuildWorker: false,
@@ -63,7 +67,7 @@ export default function nextConfig(phase: string): NextConfig {
       serverMinification: false,
       preloadEntriesOnStart: false,
       cpus: 1,
-      staticGenerationMaxConcurrency: 4,
+      staticGenerationMaxConcurrency: 1,
       optimizePackageImports: [
         'lucide-react',
         'recharts',
@@ -78,7 +82,11 @@ export default function nextConfig(phase: string): NextConfig {
         '@radix-ui/react-tabs',
       ],
     },
-    webpack: (config, { isServer }) => {
+    webpack: (config, { isServer, dev }) => {
+      if (!dev) {
+        // Avoid serializing huge webpack pack caches in RAM inside 4GB swapless containers.
+        config.cache = false;
+      }
       if (isServer) {
         // Client Firebase SDK is never executed with gRPC on the server;
         // stubbing gRPC in webpack server bundles cuts ~3MB from every SSR page chunk and slashes trace time.

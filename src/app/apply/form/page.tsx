@@ -80,6 +80,13 @@ import {
   getStoredPendingReferralCode,
   registerCandidateReferralRelationship,
 } from '@/lib/referral-system';
+import { TrainingVideoThumbnail } from '@/components/TrainingVideoThumbnail';
+import {
+  extractYouTubeId,
+  getCourseThumbnail,
+  isCourseVisibleToRole,
+  type TrainingCourseItem,
+} from '@/lib/training-utils';
 
 const ACTIVE_APPLY_STORAGE_KEY = 'jobconnect-active-application';
 const AUTO_APPROVAL_DELAY_MS = 30 * 60 * 1000; // 30 minutes automatic approval
@@ -377,8 +384,8 @@ function ApplyFormContent() {
   const [adminApproved, setAdminApproved] = useState(false);
   const [adminRejected, setAdminRejected] = useState(false);
   const [feePaid, setFeePaid] = useState(false);
-  const [watchedVideos, setWatchedVideos] = useState<number[]>([]);
-  const [activeVideoIdx, setActiveVideoIdx] = useState<number | null>(null);
+  const [watchedVideos, setWatchedVideos] = useState<string[]>([]);
+  const [inlinePlayingVideoId, setInlinePlayingVideoId] = useState<string | null>(null);
   const [workerId, setWorkerId] = useState('SUP-2026-8841');
   const [paymentMethod, setPaymentMethod] = useState('upi_direct');
   const [paymentUtr, setPaymentUtr] = useState('');
@@ -495,6 +502,52 @@ function ApplyFormContent() {
     if (Number.isFinite(globalFee) && globalFee > 0) return globalFee;
     return 1000;
   }, [selectedJob, livePaymentConfig]);
+
+  // Live Admin-uploaded Training Courses from Firestore
+  const trainingCoursesQuery = useMemo(
+    () => (db && authUser ? collection(db, 'training_courses') : null),
+    [db, authUser]
+  );
+  const { data: rawTrainingCourses } = useCollection<TrainingCourseItem>(trainingCoursesQuery);
+
+  const step5TrainingVideos = useMemo(() => {
+    const liveActive = (rawTrainingCourses || [])
+      .filter((c) => isCourseVisibleToRole(c, 'user'))
+      .sort((a, b) =>
+        String(a.createdAt || a.updatedAt || '').localeCompare(String(b.createdAt || b.updatedAt || ''))
+      );
+
+    if (liveActive.length > 0) {
+      return liveActive.map((c, idx) => ({
+        id: c.id,
+        title: c.title,
+        description: c.description || 'इस ट्रेनिंग वीडियो को ध्यान से देखें और सभी निर्देशों का पालन करें।',
+        videoUrl: c.videoUrl || '',
+        thumbnailUrl: c.thumbnailUrl || '',
+        category: c.category || `Module 0${idx + 1}`,
+        durationLabel: c.durationLabel || '',
+        isLiveCourse: true,
+      }));
+    }
+
+    return TRAINING_MODULES.map((m) => ({
+      id: String(m.id),
+      title: m.title,
+      description: m.desc,
+      videoUrl: '',
+      thumbnailUrl: '',
+      category: `Module 0${m.id}`,
+      durationLabel: m.duration,
+      isLiveCourse: false,
+    }));
+  }, [rawTrainingCourses]);
+
+  const completedStep5Count = useMemo(
+    () => step5TrainingVideos.filter((v) => watchedVideos.includes(v.id)).length,
+    [step5TrainingVideos, watchedVideos]
+  );
+  const allStep5VideosWatched =
+    step5TrainingVideos.length > 0 && completedStep5Count >= step5TrainingVideos.length;
 
   // Restore pending application if the candidate returns while waiting for Admin Approval
   useEffect(() => {
@@ -1490,18 +1543,37 @@ function ApplyFormContent() {
     }
   };
 
-  const handleVideoWatch = (id: number) => {
-    if (watchedVideos.includes(id)) return;
-    setWatchedVideos((prev) => [...prev, id]);
-    setActiveVideoIdx(null);
-    toast({ title: `Module ${id} Verified!`, description: 'Training progress recorded.' });
+  const handleVideoWatch = async (videoId: string) => {
+    setWatchedVideos((prev) => (prev.includes(videoId) ? prev : [...prev, videoId]));
+    const matched = step5TrainingVideos.find((v) => v.id === videoId);
+    if (db && authUser && matched?.isLiveCourse) {
+      const nowIso = new Date().toISOString();
+      await setDoc(
+        doc(db, 'training_progress', authUser.uid, 'videos', videoId),
+        {
+          videoId,
+          videoTitle: matched.title,
+          completed: true,
+          completedAt: nowIso,
+          watchCount: 1,
+          lastWatchedAt: nowIso,
+          updatedAt: nowIso,
+        },
+        { merge: true }
+      ).catch(() => {});
+    }
+    toast({ title: 'Training Video Completed ✓', description: 'आपका ट्रेनिंग प्रोग्रेस सेव हो गया है।' });
   };
 
   const finalizeEnrollment = async () => {
-    if (watchedVideos.length < 4) {
-      toast({ title: 'Training Incomplete', description: 'कृपया सभी 4 ट्रेनिंग मॉड्यूल पूरे देखें।', variant: 'destructive' });
+    if (!allStep5VideosWatched) {
+      toast({
+        title: 'Training Incomplete',
+        description: 'कृपया आगे बढ़ने से पहले सभी ट्रेनिंग वीडियो देखें और Mark as Watched करें।',
+        variant: 'destructive',
+      });
       void speakVoice(
-        'कृपया ध्यान दें, अभी ट्रेनिंग पूरी नहीं हुई है। आगे बढ़ने से पहले सभी 4 ट्रेनिंग वीडियो पूरे देखें।',
+        'कृपया ध्यान दें, अभी ट्रेनिंग पूरी नहीं हुई है। आगे बढ़ने से पहले सभी ट्रेनिंग वीडियो पूरे देखें।',
         'error'
       );
       return;
@@ -1653,7 +1725,7 @@ function ApplyFormContent() {
           : 'STAGE 04 • DOCUMENTS SENT TO ADMIN FOR APPROVAL',
         icon: adminApproved ? QrCode : Clock,
       },
-      5: { title: 'MANDATORY VIDEO TRAINING', subtitle: 'STAGE 05 • COMPLETE ALL 4 MODULES', icon: PlayCircle },
+      5: { title: 'MANDATORY VIDEO TRAINING', subtitle: 'STAGE 05 • WATCH TRAINING VIDEOS', icon: PlayCircle },
       6: { title: 'VERIFICATION COMPLETE', subtitle: 'STAGE 06 • OPENING USER DASHBOARD', icon: BadgeCheck },
     };
     return metas[step] || metas[1];
@@ -1825,7 +1897,7 @@ function ApplyFormContent() {
                 const isDone =
                   currentStep > s.id ||
                   (s.id === 4 && feePaid) ||
-                  (s.id === 5 && watchedVideos.length === 4);
+                  (s.id === 5 && allStep5VideosWatched);
                 const isActive = currentStep === s.id;
                 return (
                   <button
@@ -2914,57 +2986,135 @@ function ApplyFormContent() {
                 <div className="space-y-6 animate-in slide-in-from-right-4 duration-300">
                   <div className="flex flex-wrap justify-between items-center gap-3 bg-emerald-50 border-2 border-emerald-300 px-5 py-4 rounded-2xl">
                     <div className="text-xs sm:text-sm font-black text-emerald-900 uppercase">
-                      ✅ ट्रेनिंग फीस पेमेंट सफल • सभी ट्रेनिंग मॉड्यूल अनलॉक हो गए हैं
+                      ✅ ट्रेनिंग फीस पेमेंट सफल • सभी ट्रेनिंग वीडियो थंबनेल के साथ अनलॉक हैं
                     </div>
                     <span className="text-xs font-black text-white bg-emerald-600 px-4 py-1.5 rounded-full shadow-sm">
-                      {watchedVideos.length} / 4 Done
+                      {completedStep5Count} / {step5TrainingVideos.length} Done
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    {TRAINING_MODULES.map((m, idx) => {
-                      const isUnlocked = idx === 0 || watchedVideos.includes(TRAINING_MODULES[idx - 1].id);
+                  <div
+                    className={cn(
+                      'grid gap-6',
+                      step5TrainingVideos.length === 1
+                        ? 'grid-cols-1 max-w-3xl mx-auto'
+                        : 'grid-cols-1 md:grid-cols-2'
+                    )}
+                  >
+                    {step5TrainingVideos.map((m, idx) => {
                       const isDone = watchedVideos.includes(m.id);
+                      const isPlayingInline = inlinePlayingVideoId === m.id;
+                      const ytId = extractYouTubeId(m.videoUrl);
+                      const posterThumb = getCourseThumbnail(m);
+
                       return (
                         <div
                           key={m.id}
                           className={cn(
-                            'p-5 rounded-2xl border-2 flex items-center justify-between gap-4 transition shadow-sm',
+                            'rounded-[26px] border-2 overflow-hidden flex flex-col justify-between transition shadow-md',
                             isDone
-                              ? 'bg-emerald-50 border-emerald-300'
-                              : isUnlocked
-                              ? 'bg-sky-50 border-sky-200'
-                              : 'bg-slate-50 border-slate-200 opacity-65'
+                              ? 'bg-emerald-50/90 border-emerald-400'
+                              : isPlayingInline
+                                ? 'bg-white border-sky-500 shadow-xl'
+                                : 'bg-white border-sky-200 hover:border-sky-400'
                           )}
                         >
-                          <div className="flex items-center gap-3.5 min-w-0">
-                            <div
-                              className={cn(
-                                'w-11 h-11 rounded-xl flex items-center justify-center font-black text-xs shrink-0',
-                                isDone ? 'orb-3d-done text-white' : 'bg-sky-600 text-white'
-                              )}
-                            >
-                              {isDone ? '✓' : `0${m.id}`}
+                          {/* Video Thumbnail with Click-to-Play Overlay OR Active Inline Player */}
+                          <div className="relative aspect-video w-full bg-slate-950 border-b-2 border-sky-200 overflow-hidden">
+                            {isPlayingInline ? (
+                              ytId ? (
+                                <iframe
+                                  src={`https://www.youtube.com/embed/${ytId}?autoplay=1&rel=0`}
+                                  title={m.title}
+                                  className="w-full h-full border-0"
+                                  allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                                  allowFullScreen
+                                />
+                              ) : m.videoUrl ? (
+                                <video
+                                  src={m.videoUrl}
+                                  poster={posterThumb || undefined}
+                                  controls
+                                  autoPlay
+                                  playsInline
+                                  onEnded={() => void handleVideoWatch(m.id)}
+                                  className="w-full h-full object-contain bg-slate-950"
+                                />
+                              ) : (
+                                <div className="w-full h-full bg-gradient-to-br from-sky-100 via-indigo-50 to-emerald-50 flex flex-col items-center justify-center p-6 text-center gap-3">
+                                  <div className="w-14 h-14 rounded-full orb-3d-active flex items-center justify-center text-white">
+                                    <Play className="w-7 h-7 fill-current ml-0.5" />
+                                  </div>
+                                  <p className="text-xs sm:text-sm font-bold text-slate-800 max-w-md leading-relaxed">
+                                    {m.description}
+                                  </p>
+                                </div>
+                              )
+                            ) : (
+                              <TrainingVideoThumbnail
+                                title={m.title}
+                                videoUrl={m.videoUrl}
+                                thumbnailUrl={m.thumbnailUrl}
+                                category={m.category}
+                                durationLabel={m.durationLabel}
+                                isCompleted={isDone}
+                                badgeText={`#${idx + 1}`}
+                                size={step5TrainingVideos.length === 1 ? 'lg' : 'md'}
+                                onClick={() => setInlinePlayingVideoId(m.id)}
+                              />
+                            )}
+                          </div>
+
+                          {/* Card Body & Controls */}
+                          <div className="p-5 flex-1 flex flex-col justify-between gap-4">
+                            <div className="space-y-1.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="px-2.5 py-0.5 rounded-lg bg-sky-100 text-sky-800 text-[10px] font-black uppercase">
+                                  {m.category || `Video #${idx + 1}`}
+                                </span>
+                                {isDone ? (
+                                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-emerald-600 text-white text-[10px] font-black uppercase">
+                                    <CheckCircle2 className="w-3 h-3" /> Watched ✓
+                                  </span>
+                                ) : isPlayingInline ? (
+                                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-indigo-600 text-white text-[10px] font-black uppercase animate-pulse">
+                                    Playing Now
+                                  </span>
+                                ) : null}
+                              </div>
+                              <h3 className="text-base sm:text-lg font-black text-slate-950 uppercase leading-snug">
+                                {m.title}
+                              </h3>
+                              <p className="text-xs sm:text-sm font-bold text-slate-600 line-clamp-2 leading-relaxed">
+                                {m.description}
+                              </p>
                             </div>
-                            <div className="min-w-0">
-                              <p className="text-sm font-black text-slate-950 leading-tight">{m.title}</p>
-                              <p className="text-xs font-bold text-slate-600 mt-1 uppercase">{m.duration}</p>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                              <button
+                                type="button"
+                                onClick={() => setInlinePlayingVideoId(m.id)}
+                                className="btn-3d-primary h-11 px-4 rounded-xl text-white text-xs font-black uppercase flex items-center justify-center gap-1.5 cursor-pointer"
+                              >
+                                <Play className="w-4 h-4 fill-current" />
+                                <span>{isPlayingInline ? 'Restart Video' : isDone ? 'Replay Video' : 'Play Video'}</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => void handleVideoWatch(m.id)}
+                                className={cn(
+                                  'h-11 px-4 rounded-xl text-xs font-black uppercase flex items-center justify-center gap-1.5 cursor-pointer transition',
+                                  isDone
+                                    ? 'bg-emerald-600 text-white shadow-sm'
+                                    : 'btn-3d-emerald text-white'
+                                )}
+                              >
+                                <CheckSquare className="w-4 h-4" />
+                                <span>{isDone ? 'Watched ✓' : 'Mark as Watched'}</span>
+                              </button>
                             </div>
                           </div>
-                          <button
-                            type="button"
-                            onClick={() => isUnlocked && setActiveVideoIdx(idx)}
-                            className={cn(
-                              'px-4 py-2.5 rounded-xl text-xs font-black uppercase transition shrink-0',
-                              isDone
-                                ? 'bg-emerald-600 text-white'
-                                : isUnlocked
-                                ? 'btn-3d-primary text-white'
-                                : 'bg-slate-200 text-slate-500'
-                            )}
-                          >
-                            {isDone ? 'Replay' : 'Watch'}
-                          </button>
                         </div>
                       );
                     })}
@@ -2973,7 +3123,7 @@ function ApplyFormContent() {
                   <div
                     className={cn(
                       'bg-violet-50 p-6 rounded-2xl border-2 border-violet-200 space-y-4 transition',
-                      watchedVideos.length < 4 && 'opacity-50 pointer-events-none'
+                      !allStep5VideosWatched && 'opacity-50 pointer-events-none'
                     )}
                   >
                     <div className="flex flex-wrap justify-between items-center gap-2">
@@ -3001,7 +3151,7 @@ function ApplyFormContent() {
                   <button
                     type="button"
                     onClick={finalizeEnrollment}
-                    disabled={isSubmitting || watchedVideos.length < 4}
+                    disabled={isSubmitting || !allStep5VideosWatched}
                     className="btn-3d-emerald w-full py-4 rounded-2xl text-white text-sm font-black uppercase tracking-widest flex items-center justify-center"
                   >
                     {isSubmitting ? <Loader2 className="animate-spin h-6 w-6" /> : 'Complete Training & Open Dashboard'}
@@ -3068,46 +3218,6 @@ function ApplyFormContent() {
           </div>
         </div>
       </main>
-
-      {activeVideoIdx !== null && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-200">
-          <div className="box-3d-global max-w-2xl w-full rounded-[32px] overflow-hidden text-slate-900">
-            <div className="px-6 py-4 border-b-2 border-sky-100 flex justify-between items-center bg-gradient-to-r from-sky-50 to-indigo-50">
-              <div>
-                <p className="text-xs font-black text-sky-700 uppercase tracking-widest">
-                  MODULE 0{activeVideoIdx + 1}
-                </p>
-                <h3 className="text-base font-black text-slate-950 uppercase">{TRAINING_MODULES[activeVideoIdx].title}</h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setActiveVideoIdx(null)}
-                className="p-2 rounded-xl bg-white border border-slate-200 hover:bg-rose-50 transition-colors"
-              >
-                <X className="w-5 h-5 text-slate-700" />
-              </button>
-            </div>
-            <div className="p-6 space-y-6 bg-white">
-              <div className="aspect-video bg-gradient-to-br from-sky-100 via-indigo-50 to-emerald-50 rounded-2xl flex flex-col items-center justify-center text-center p-8 border-2 border-sky-200 shadow-inner">
-                <div className="w-16 h-16 rounded-full orb-3d-active flex items-center justify-center text-white mb-4">
-                  <Play className="w-8 h-8 fill-current ml-1" />
-                </div>
-                <p className="text-sm font-bold text-slate-800 leading-relaxed max-w-md">
-                  {TRAINING_MODULES[activeVideoIdx].desc}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => handleVideoWatch(TRAINING_MODULES[activeVideoIdx].id)}
-                className="btn-3d-emerald w-full py-4 rounded-2xl text-white text-sm font-black uppercase tracking-wider flex items-center justify-center gap-2"
-              >
-                <CheckSquare className="w-5 h-5" />
-                <span>मैंने यह वीडियो देख लिया है (Mark as Watched)</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

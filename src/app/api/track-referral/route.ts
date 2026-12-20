@@ -30,6 +30,16 @@ const trackReferralSchema = z.object({
     .min(8, 'timestamp must be a valid ISO date string')
     .max(64)
     .refine((val) => Number.isFinite(Date.parse(val)), 'timestamp must be a valid ISO date string'),
+  has_subscription: z.boolean().optional(),
+  hasSubscription: z.boolean().optional(),
+  subscription_status: z.enum(['subscribed', 'without_subscription', 'expired', 'trial']).optional(),
+  subscriptionStatus: z.enum(['subscribed', 'without_subscription', 'expired', 'trial']).optional(),
+  subscription_plan: z.string().trim().max(120).optional(),
+  subscriptionPlan: z.string().trim().max(120).optional(),
+  plan_name: z.string().trim().max(120).optional(),
+  planName: z.string().trim().max(120).optional(),
+  subscription_amount: z.coerce.number().finite().min(0).max(1000000).optional(),
+  subscriptionAmount: z.coerce.number().finite().min(0).max(1000000).optional(),
 });
 
 function timingSafeEqualStr(a: string, b: string): boolean {
@@ -84,6 +94,7 @@ export async function POST(request: Request) {
     const apiKey =
       request.headers.get('x-api-key')?.trim() ||
       request.headers.get('x-webhook-secret')?.trim() ||
+      request.headers.get('x-dukaango-secret')?.trim() ||
       bearerSecret ||
       '';
     if (!apiKey || apiKey.length < 12) {
@@ -118,7 +129,49 @@ export async function POST(request: Request) {
       );
     }
 
-    const parsed = trackReferralSchema.safeParse(rawBody);
+    const rawObj = rawBody as Record<string, any>;
+    const rawStatusStr = String(rawObj.status ?? 'joined').trim().toLowerCase();
+    const normalizedTrackStatus: 'joined' | 'verified' =
+      rawStatusStr === 'verified' || rawStatusStr === 'approved' || rawStatusStr === 'active'
+        ? 'verified'
+        : 'joined';
+    const rawTs = rawObj.timestamp ?? rawObj.createdAt ?? rawObj.joinedAt;
+    const safeTimestamp =
+      typeof rawTs === 'string' && Number.isFinite(Date.parse(rawTs))
+        ? rawTs
+        : new Date().toISOString();
+    const vendorNameResolved = String(
+      rawObj.vendor_name ?? rawObj.vendorName ?? rawObj.ownerName ?? rawObj.owner_name ?? rawObj.name ?? rawObj.business_name ?? rawObj.shopName ?? ''
+    ).trim();
+    const businessNameResolved = String(
+      rawObj.business_name ?? rawObj.businessName ?? rawObj.shopName ?? rawObj.shop_name ?? rawObj.storeName ?? vendorNameResolved
+    ).trim();
+    const phoneResolved =
+      String(rawObj.phone ?? rawObj.mobile ?? rawObj.contactNumber ?? rawObj.contact_number ?? '').trim() || 'N/A';
+
+    const normalizedRaw = {
+      ...rawObj,
+      referral_id: String(
+        rawObj.referral_id ??
+          rawObj.referralId ??
+          rawObj.refer_id ??
+          rawObj.referId ??
+          rawObj.refCode ??
+          rawObj.referralCode ??
+          rawObj.referredByCode ??
+          ''
+      ).trim(),
+      vendor_id: String(
+        rawObj.vendor_id ?? rawObj.vendorId ?? rawObj.externalVendorId ?? rawObj.external_vendor_id ?? rawObj.id ?? ''
+      ).trim(),
+      vendor_name: vendorNameResolved,
+      business_name: businessNameResolved,
+      phone: phoneResolved,
+      status: normalizedTrackStatus,
+      timestamp: safeTimestamp,
+    };
+
+    const parsed = trackReferralSchema.safeParse(normalizedRaw);
     if (!parsed.success) {
       return NextResponse.json(
         {
@@ -163,9 +216,36 @@ export async function POST(request: Request) {
       );
     }
 
+    const resolvedPlan = (
+      payload.subscriptionPlan ||
+      payload.subscription_plan ||
+      payload.planName ||
+      payload.plan_name ||
+      ''
+    ).trim();
+    const resolvedAmount = Number(payload.subscriptionAmount ?? payload.subscription_amount ?? 0) || 0;
+    const rawSubStatus = payload.subscriptionStatus || payload.subscription_status;
+    const resolvedHasSub =
+      typeof payload.hasSubscription === 'boolean'
+        ? payload.hasSubscription
+        : typeof payload.has_subscription === 'boolean'
+        ? payload.has_subscription
+        : rawSubStatus
+        ? rawSubStatus === 'subscribed' || rawSubStatus === 'trial'
+        : resolvedAmount > 0 || Boolean(resolvedPlan && !['free', 'none', 'no subscription', 'without subscription'].includes(resolvedPlan.toLowerCase()));
+    const resolvedSubStatus =
+      rawSubStatus || (resolvedHasSub ? 'subscribed' : 'without_subscription');
+    const finalPlanLabel = resolvedPlan || (resolvedHasSub ? 'Paid Subscription' : 'Free / No Subscription');
+
     const syncSignature = buildTrackSignature(apiKey, workerId, payload.vendor_id);
     const workerRef = doc(db, 'workers', workerId);
     const vendorRef = doc(db, 'workers', workerId, 'referred_vendors', payload.vendor_id);
+    const vendorDocId = `EXT_TRK_${payload.vendor_id}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+    const vendorSyncSig = crypto
+      .createHash('sha256')
+      .update(`${apiKey}:${vendorDocId}`, 'utf8')
+      .digest('hex')
+      .toUpperCase();
 
     // 2. Attempt A: Brand-new vendor record + atomic counter increment on workers/{workerId}
     try {
@@ -178,6 +258,10 @@ export async function POST(request: Request) {
         business_name: payload.business_name,
         phone: payload.phone,
         status: payload.status,
+        hasSubscription: resolvedHasSub,
+        subscriptionStatus: resolvedSubStatus,
+        subscriptionPlan: finalPlanLabel,
+        subscriptionAmount: resolvedAmount,
         timestamp: normalizedIsoTimestamp,
         joinedAt: normalizedIsoTimestamp,
         ...(payload.status === 'verified' ? { verifiedAt: normalizedIsoTimestamp } : {}),
@@ -206,12 +290,6 @@ export async function POST(request: Request) {
 
       // Best-effort mirror to main `vendors` collection so full vendor views & Admin Referrals stay in sync
       try {
-        const vendorDocId = `EXT_TRK_${payload.vendor_id}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
-        const vendorSyncSig = crypto
-          .createHash('sha256')
-          .update(`${apiKey}:${vendorDocId}`, 'utf8')
-          .digest('hex')
-          .toUpperCase();
         await setDoc(doc(db, 'vendors', vendorDocId), {
           id: vendorDocId,
           name: payload.business_name || payload.vendor_name,
@@ -227,6 +305,11 @@ export async function POST(request: Request) {
           fullFormattedAddress: '',
           sourceWebsite: 'Dukaango Platform',
           externalVendorId: payload.vendor_id,
+          planName: finalPlanLabel,
+          hasSubscription: resolvedHasSub,
+          subscriptionStatus: resolvedSubStatus,
+          subscriptionPlan: finalPlanLabel,
+          subscriptionAmount: resolvedAmount,
           status: payload.status === 'verified' ? 'Verified' : 'Pending',
           commission: 250,
           candidateUid: workerId,
@@ -237,13 +320,19 @@ export async function POST(request: Request) {
           syncSignature: vendorSyncSig,
           createdAt: normalizedIsoTimestamp,
           updatedAt: nowIso,
-        });
+        }, { merge: true });
       } catch {
         // Non-blocking mirror: primary workers/{workerId}/referred_vendors sync already succeeded
       }
 
       return NextResponse.json(
-        { success: true, message: 'Referral synced' },
+        {
+          success: true,
+          message: 'Referral synced',
+          hasSubscription: resolvedHasSub,
+          subscriptionStatus: resolvedSubStatus,
+          subscriptionPlan: finalPlanLabel,
+        },
         { status: 200, headers: corsHeaders }
       );
     } catch (createErr) {
@@ -266,6 +355,10 @@ export async function POST(request: Request) {
           business_name: payload.business_name,
           phone: payload.phone,
           status: 'verified',
+          hasSubscription: resolvedHasSub,
+          subscriptionStatus: resolvedSubStatus,
+          subscriptionPlan: finalPlanLabel,
+          subscriptionAmount: resolvedAmount,
           timestamp: normalizedIsoTimestamp,
           verifiedAt: normalizedIsoTimestamp,
           updatedAt: nowIso,
@@ -280,8 +373,37 @@ export async function POST(request: Request) {
 
         await verifyBatch.commit();
 
+        try {
+          await setDoc(doc(db, 'vendors', vendorDocId), {
+            id: vendorDocId,
+            name: payload.business_name || payload.vendor_name,
+            shopName: payload.business_name || payload.vendor_name,
+            ownerName: payload.vendor_name,
+            mobile: payload.phone,
+            planName: finalPlanLabel,
+            hasSubscription: resolvedHasSub,
+            subscriptionStatus: resolvedSubStatus,
+            subscriptionPlan: finalPlanLabel,
+            subscriptionAmount: resolvedAmount,
+            status: 'Verified',
+            candidateUid: workerId,
+            referredByCode: matchedReferralId,
+            syncedFromExternal: true,
+            syncSignature: vendorSyncSig,
+            updatedAt: nowIso,
+          }, { merge: true });
+        } catch {
+          // Non-blocking mirror
+        }
+
         return NextResponse.json(
-          { success: true, message: 'Referral synced' },
+          {
+            success: true,
+            message: 'Referral synced',
+            hasSubscription: resolvedHasSub,
+            subscriptionStatus: resolvedSubStatus,
+            subscriptionPlan: finalPlanLabel,
+          },
           { status: 200, headers: corsHeaders }
         );
       } catch (verifyErr) {
@@ -292,19 +414,51 @@ export async function POST(request: Request) {
       }
     }
 
-    // 4. Attempt C: Idempotent detail update for duplicate 'joined' or duplicate 'verified' (NO counter change)
+    // 4. Attempt C: Idempotent detail & subscription update for duplicate 'joined' or 'verified' (NO counter change)
     try {
       await updateDoc(vendorRef, {
         vendor_name: payload.vendor_name,
         business_name: payload.business_name,
         phone: payload.phone,
+        hasSubscription: resolvedHasSub,
+        subscriptionStatus: resolvedSubStatus,
+        subscriptionPlan: finalPlanLabel,
+        subscriptionAmount: resolvedAmount,
         timestamp: normalizedIsoTimestamp,
         updatedAt: nowIso,
         syncSignature,
       });
 
+      try {
+        await setDoc(doc(db, 'vendors', vendorDocId), {
+          id: vendorDocId,
+          name: payload.business_name || payload.vendor_name,
+          shopName: payload.business_name || payload.vendor_name,
+          ownerName: payload.vendor_name,
+          mobile: payload.phone,
+          planName: finalPlanLabel,
+          hasSubscription: resolvedHasSub,
+          subscriptionStatus: resolvedSubStatus,
+          subscriptionPlan: finalPlanLabel,
+          subscriptionAmount: resolvedAmount,
+          candidateUid: workerId,
+          referredByCode: matchedReferralId,
+          syncedFromExternal: true,
+          syncSignature: vendorSyncSig,
+          updatedAt: nowIso,
+        }, { merge: true });
+      } catch {
+        // Non-blocking mirror
+      }
+
       return NextResponse.json(
-        { success: true, message: 'Referral synced' },
+        {
+          success: true,
+          message: 'Referral synced',
+          hasSubscription: resolvedHasSub,
+          subscriptionStatus: resolvedSubStatus,
+          subscriptionPlan: finalPlanLabel,
+        },
         { status: 200, headers: corsHeaders }
       );
     } catch (idempotentErr) {

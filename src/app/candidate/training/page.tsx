@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useToast } from '@/hooks/use-toast';
+import { TrainingVideoThumbnail } from '@/components/TrainingVideoThumbnail';
 import {
   extractYouTubeId,
   formatRoleBadges,
@@ -49,6 +50,7 @@ export default function TrainingCenterPage() {
   const [categoryFilter, setCategoryFilter] = useState('All');
   const [replayNonce, setReplayNonce] = useState(0);
   const [forceStartFromZero, setForceStartFromZero] = useState(false);
+  const [isPlayerStarted, setIsPlayerStarted] = useState(false);
   const [savingProgress, setSavingProgress] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -58,19 +60,19 @@ export default function TrainingCenterPage() {
   const { data: profile } = useDoc<any>(profileRef);
 
   const coursesQuery = useMemo(() => (db ? collection(db, 'training_courses') : null), [db]);
-  const { data: rawCourses, loading: coursesLoading } = useCollection<TrainingCourseItem>(coursesQuery);
+  const { data: rawCourses, loading: coursesLoading } = useCollection<TrainingCourseItem>(coursesQuery as any);
 
   const progressSummaryRef = useMemo(
     () => (db && user ? doc(db, 'training_progress', user.uid) : null),
     [db, user]
   );
-  const { data: progressSummary } = useDoc<TrainingUserSummary>(progressSummaryRef);
+  const { data: progressSummary } = useDoc<TrainingUserSummary>(progressSummaryRef as any);
 
   const videoProgressQuery = useMemo(
     () => (db && user ? collection(db, 'training_progress', user.uid, 'videos') : null),
     [db, user]
   );
-  const { data: videoProgressList } = useCollection<TrainingVideoProgressItem>(videoProgressQuery);
+  const { data: videoProgressList } = useCollection<TrainingVideoProgressItem>(videoProgressQuery as any);
 
   const userTrainingRole = useMemo(
     () => normalizeRoleForTraining(currentUser?.role || profile?.role),
@@ -275,6 +277,7 @@ export default function TrainingCenterPage() {
   const handleSelectCourse = (course: TrainingCourseItem, replayFromZero = false) => {
     setSelectedCourseId(course.id);
     setForceStartFromZero(replayFromZero);
+    setIsPlayerStarted(true);
     setReplayNonce((n) => n + 1);
     lastSavedTimeRef.current = 0;
 
@@ -301,6 +304,7 @@ export default function TrainingCenterPage() {
   const handleReplayActiveFromStart = () => {
     if (!activeCourse) return;
     setForceStartFromZero(true);
+    setIsPlayerStarted(true);
     setReplayNonce((n) => n + 1);
     if (videoRef.current) {
       videoRef.current.currentTime = 0;
@@ -495,12 +499,26 @@ export default function TrainingCenterPage() {
           <div className="lg:col-span-8 space-y-6">
             {activeCourse && (
               <Card className="box-3d-global rounded-[32px] overflow-hidden">
-                {/* Inline Player Surface */}
-                <div className="relative aspect-video bg-sky-100 border-b-2 border-sky-200">
-                  {activeYoutubeId ? (
+                {/* Inline Player Surface (Thumbnail + Play Button until clicked) */}
+                <div className="relative aspect-video bg-slate-950 border-b-2 border-sky-200 overflow-hidden">
+                  {!isPlayerStarted ? (
+                    <TrainingVideoThumbnail
+                      title={activeCourse.title}
+                      videoUrl={activeCourse.videoUrl}
+                      thumbnailUrl={activeCourse.thumbnailUrl}
+                      category={activeCourse.category || 'Training Video'}
+                      durationLabel={activeCourse.durationLabel}
+                      isCompleted={Boolean(activeProgress?.completed)}
+                      size="lg"
+                      onClick={() => {
+                        setIsPlayerStarted(true);
+                        persistVideoProgress(activeCourse, { incrementWatchCount: true });
+                      }}
+                    />
+                  ) : activeYoutubeId ? (
                     <iframe
                       key={`${activeCourse.id}-${replayNonce}`}
-                      src={`https://www.youtube.com/embed/${activeYoutubeId}?start=${resumeStartSec}&rel=0`}
+                      src={`https://www.youtube.com/embed/${activeYoutubeId}?start=${resumeStartSec}&autoplay=1&rel=0`}
                       title={activeCourse.title}
                       className="w-full h-full border-0"
                       allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
@@ -513,6 +531,7 @@ export default function TrainingCenterPage() {
                       src={activeCourse.videoUrl}
                       poster={getCourseThumbnail(activeCourse) || undefined}
                       controls
+                      autoPlay
                       playsInline
                       onLoadedMetadata={handleHtml5LoadedMetadata}
                       onTimeUpdate={handleHtml5TimeUpdate}
@@ -677,7 +696,6 @@ export default function TrainingCenterPage() {
                 {filteredCourses.map((course, idx) => {
                   const prog = progressMap[course.id];
                   const isSelected = activeCourse?.id === course.id;
-                  const thumb = getCourseThumbnail(course);
                   return (
                     <div
                       key={course.id}
@@ -691,14 +709,17 @@ export default function TrainingCenterPage() {
                       )}
                     >
                       <div className="flex gap-3 items-start">
-                        <div className="relative w-20 h-14 rounded-xl bg-sky-100 border border-sky-200 overflow-hidden shrink-0 flex items-center justify-center">
-                          {thumb ? (
-                            // eslint-disable-next-line @next/next/no-img-element
-                            <img src={thumb} alt={course.title} className="w-full h-full object-cover" />
-                          ) : (
-                            <Play className="h-6 w-6 text-sky-600" />
-                          )}
-                          <span className="absolute bottom-1 right-1 bg-slate-900/80 text-white text-[9px] font-black px-1.5 py-0.5 rounded">
+                        <div className="relative w-24 h-16 rounded-xl bg-slate-900 border border-sky-200 overflow-hidden shrink-0">
+                          <TrainingVideoThumbnail
+                            title={course.title}
+                            videoUrl={course.videoUrl}
+                            thumbnailUrl={course.thumbnailUrl}
+                            isCompleted={Boolean(prog?.completed)}
+                            size="sm"
+                            showPlayHint={false}
+                            onClick={() => handleSelectCourse(course, false)}
+                          />
+                          <span className="absolute bottom-1 right-1 z-[4] bg-slate-900/85 text-white text-[9px] font-black px-1.5 py-0.5 rounded pointer-events-none">
                             #{idx + 1}
                           </span>
                         </div>

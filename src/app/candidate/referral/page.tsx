@@ -57,6 +57,7 @@ import {
   submitReferralWithdrawalRequest,
   type ReferralCommissionConfig,
 } from '@/lib/referral-system';
+import { resolveVendorSubscription } from '@/lib/vendor-subscription';
 
 function parseDateMs(val: any): number {
   if (!val) return 0;
@@ -934,6 +935,7 @@ export default function ReferralPage() {
                         const rejected = String(v.status || '').toUpperCase() === 'REJECTED';
                         const shop = v.shopName || v.name || 'Vendor';
                         const owner = v.ownerName && v.ownerName !== shop ? v.ownerName : '';
+                        const subInfo = resolveVendorSubscription(v);
                         const locationText =
                           v.fullFormattedAddress ||
                           [v.address, v.city, v.state, v.pincode].filter(Boolean).join(', ') ||
@@ -954,6 +956,16 @@ export default function ReferralPage() {
                                         <Globe className="h-2.5 w-2.5 mr-1" /> External Website
                                       </Badge>
                                     )}
+                                    <Badge
+                                      className={cn(
+                                        'border-none text-[9px] font-black uppercase',
+                                        subInfo.hasSubscription
+                                          ? 'bg-emerald-100 text-emerald-800'
+                                          : 'bg-orange-100 text-orange-800'
+                                      )}
+                                    >
+                                      {subInfo.label}
+                                    </Badge>
                                   </div>
                                   {owner && (
                                     <p className="text-xs font-bold text-slate-700">Owner: {owner}</p>
@@ -1112,7 +1124,16 @@ export default function ReferralPage() {
                 <DetailTile label="Mobile Number" value={selectedVendor.mobile} />
                 <DetailTile label="Email Address" value={selectedVendor.email} />
                 <DetailTile label="Business Category" value={selectedVendor.category} />
-                <DetailTile label="Plan / Package" value={selectedVendor.planName} />
+                <DetailTile label="Subscription Status" value={resolveVendorSubscription(selectedVendor).label} />
+                <DetailTile label="Subscription Plan" value={resolveVendorSubscription(selectedVendor).planName} />
+                <DetailTile
+                  label="Subscription Amount"
+                  value={
+                    resolveVendorSubscription(selectedVendor).amount > 0
+                      ? `₹ ${resolveVendorSubscription(selectedVendor).amount.toLocaleString('en-IN')}`
+                      : '₹ 0 (Free)'
+                  }
+                />
                 <DetailTile label="City" value={selectedVendor.city} />
                 <DetailTile label="District" value={selectedVendor.district} />
                 <DetailTile label="State" value={selectedVendor.state} />

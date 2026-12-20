@@ -58,6 +58,14 @@ service cloud.firestore {
              request.resource.data.syncSignature == hashing.sha256(get(cfgPath).data.webhookSecret + ':' + vendorId).toHexString();
     }
 
+    function isValidWebhookVendorUpdate(vendorId) {
+      return isValidWebhookVendorCreate(vendorId) &&
+             resource.data.syncedFromExternal == true &&
+             request.resource.data.syncedFromExternal == true &&
+             request.resource.data.candidateUid == resource.data.candidateUid &&
+             request.resource.data.id == resource.data.id;
+    }
+
     // Cryptographic webhook signature check for Dukaango /api/track-referral
     function isValidTrackReferralSignature(workerId, vendorId, sig) {
       let cfgPath = /databases/$(database)/documents/system_config/webhook_bridge;
@@ -98,7 +106,7 @@ service cloud.firestore {
       return isValidId(workerId) &&
              isValidId(vendorId) &&
              data.keys().hasAll(['vendor_id', 'workerId', 'referral_id', 'vendor_name', 'business_name', 'phone', 'status', 'timestamp']) &&
-             data.keys().hasOnly(['vendor_id', 'workerId', 'referral_id', 'vendor_name', 'business_name', 'phone', 'status', 'timestamp', 'joinedAt', 'verifiedAt', 'updatedAt', 'syncSignature']) &&
+             data.keys().hasOnly(['vendor_id', 'workerId', 'referral_id', 'vendor_name', 'business_name', 'phone', 'status', 'hasSubscription', 'subscriptionStatus', 'subscriptionPlan', 'subscriptionAmount', 'timestamp', 'joinedAt', 'verifiedAt', 'updatedAt', 'syncSignature']) &&
              data.vendor_id == vendorId &&
              data.workerId == workerId &&
              data.referral_id is string &&
@@ -115,6 +123,10 @@ service cloud.firestore {
              data.phone.size() >= 1 &&
              data.phone.size() <= 32 &&
              data.status in ['joined', 'verified'] &&
+             (!('hasSubscription' in data) || data.hasSubscription is bool) &&
+             isBoundedOptionalString(data, 'subscriptionStatus', 40) &&
+             isBoundedOptionalString(data, 'subscriptionPlan', 120) &&
+             (!('subscriptionAmount' in data) || (data.subscriptionAmount is number && data.subscriptionAmount >= 0 && data.subscriptionAmount <= 1000000)) &&
              data.timestamp is string &&
              data.timestamp.size() >= 8 &&
              data.timestamp.size() <= 64 &&
@@ -134,6 +146,12 @@ service cloud.firestore {
              isBoundedOptionalString(data, 'vendorReferId', 64) &&
              isBoundedOptionalString(data, 'externalVendorId', 128) &&
              isBoundedOptionalString(data, 'referredByCode', 64) &&
+             (!('hasSubscription' in data) || data.hasSubscription is bool) &&
+             isBoundedOptionalString(data, 'subscriptionStatus', 40) &&
+             isBoundedOptionalString(data, 'subscriptionPlan', 120) &&
+             isBoundedOptionalString(data, 'planName', 120) &&
+             isBoundedOptionalString(data, 'subscriptionExpiry', 64) &&
+             (!('subscriptionAmount' in data) || (data.subscriptionAmount is number && data.subscriptionAmount >= 0 && data.subscriptionAmount <= 1000000)) &&
              (!('commission' in data) || (data.commission is number && data.commission >= 0 && data.commission <= 1000));
     }
 
@@ -609,13 +627,13 @@ service cloud.firestore {
             (
               resource.data.status == 'joined' &&
               request.resource.data.status == 'verified' &&
-              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['vendor_name', 'business_name', 'phone', 'status', 'timestamp', 'verifiedAt', 'updatedAt', 'syncSignature']) &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['vendor_name', 'business_name', 'phone', 'status', 'hasSubscription', 'subscriptionStatus', 'subscriptionPlan', 'subscriptionAmount', 'timestamp', 'verifiedAt', 'updatedAt', 'syncSignature']) &&
               exists(/databases/$(database)/documents/workers/$(workerId)) &&
               getAfter(/databases/$(database)/documents/workers/$(workerId)).data.total_joined == get(/databases/$(database)/documents/workers/$(workerId)).data.total_joined &&
               getAfter(/databases/$(database)/documents/workers/$(workerId)).data.total_verified == get(/databases/$(database)/documents/workers/$(workerId)).data.total_verified + 1
             ) || (
               request.resource.data.status == resource.data.status &&
-              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['vendor_name', 'business_name', 'phone', 'timestamp', 'updatedAt', 'syncSignature'])
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['vendor_name', 'business_name', 'phone', 'hasSubscription', 'subscriptionStatus', 'subscriptionPlan', 'subscriptionAmount', 'timestamp', 'updatedAt', 'syncSignature'])
             )
           )
         );
@@ -654,6 +672,9 @@ service cloud.firestore {
         request.resource.data.candidateUid == request.auth.uid &&
         isValidVendorPayload(request.resource.data) &&
         !request.resource.data.diff(resource.data).affectedKeys().hasAny(['commission', 'syncedFromExternal', 'syncSignature', 'referredByCode'])
+      ) || (
+        isValidWebhookVendorUpdate(vendorId) &&
+        isValidVendorPayload(request.resource.data)
       ));
       allow delete: if isValidId(vendorId) && isAdmin();
     }

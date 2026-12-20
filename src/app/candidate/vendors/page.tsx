@@ -33,6 +33,7 @@ import { useUser, useFirestore, useCollection } from '@/firebase';
 import { collection, query, where, limit } from 'firebase/firestore';
 import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
+import { resolveVendorSubscription } from '@/lib/vendor-subscription';
 
 function getTimestampMs(val: any): number {
   if (!val) return 0;
@@ -62,6 +63,7 @@ export default function MyVendorsPage() {
   const { data: rawVendors, loading } = useCollection<any>(vendorsQuery);
 
   const [searchTerm, setSearchTerm] = useState('');
+  const [subscriptionFilter, setSubscriptionFilter] = useState<'all' | 'subscribed' | 'without_subscription'>('all');
   const [selectedVendor, setSelectedVendor] = useState<any | null>(null);
 
   const vendors = useMemo(() => {
@@ -71,9 +73,12 @@ export default function MyVendorsPage() {
 
   const filtered = useMemo(() => {
     const term = searchTerm.trim().toLowerCase();
-    if (!term) return vendors;
-    return vendors.filter((v) =>
-      [
+    return vendors.filter((v) => {
+      const subInfo = resolveVendorSubscription(v);
+      if (subscriptionFilter === 'subscribed' && !subInfo.hasSubscription) return false;
+      if (subscriptionFilter === 'without_subscription' && subInfo.hasSubscription) return false;
+      if (!term) return true;
+      return [
         v.shopName,
         v.name,
         v.ownerName,
@@ -83,37 +88,46 @@ export default function MyVendorsPage() {
         v.address,
         v.referredByCode,
         v.sourceWebsite,
+        subInfo.label,
+        subInfo.planName,
       ]
         .filter(Boolean)
-        .some((field) => String(field).toLowerCase().includes(term))
-    );
-  }, [vendors, searchTerm]);
+        .some((field) => String(field).toLowerCase().includes(term));
+    });
+  }, [vendors, searchTerm, subscriptionFilter]);
 
   const summary = useMemo(() => {
     const verified = vendors.filter((v) => isVerifiedStatus(v.status)).length;
     const pending = vendors.filter((v) => !isVerifiedStatus(v.status) && String(v.status || '').toUpperCase() !== 'REJECTED').length;
     const externalCount = vendors.filter((v) => v.syncedFromExternal).length;
+    const subscribedCount = vendors.filter((v) => resolveVendorSubscription(v).hasSubscription).length;
+    const withoutSubCount = vendors.length - subscribedCount;
     const totalYield = vendors.reduce(
       (sum, v) => sum + (isVerifiedStatus(v.status) ? Number(v.commission || 0) : 0),
       0
     );
-    return { verified, pending, externalCount, totalYield };
+    return { verified, pending, externalCount, subscribedCount, withoutSubCount, totalYield };
   }, [vendors]);
 
   const handleExportCsv = () => {
-    const headers = ['Shop Name', 'Owner Name', 'Mobile', 'Category', 'City', 'Referral Code', 'Source Website', 'Status', 'Commission', 'Date'];
-    const rows = filtered.map((v) => [
-      `"${String(v.shopName || v.name || '').replace(/"/g, '""')}"`,
-      `"${String(v.ownerName || '').replace(/"/g, '""')}"`,
-      `"${String(v.mobile || '').replace(/"/g, '""')}"`,
-      `"${String(v.category || '').replace(/"/g, '""')}"`,
-      `"${String(v.city || v.address || '').replace(/"/g, '""')}"`,
-      `"${String(v.referredByCode || v.referredByWorkerId || '').replace(/"/g, '""')}"`,
-      `"${String(v.sourceWebsite || 'Direct').replace(/"/g, '""')}"`,
-      `"${String(v.status || 'Pending').replace(/"/g, '""')}"`,
-      Number(v.commission || 0),
-      v.createdAt ? new Date(getTimestampMs(v.createdAt)).toLocaleDateString('en-IN') : '',
-    ]);
+    const headers = ['Shop Name', 'Owner Name', 'Mobile', 'Category', 'City', 'Referral Code', 'Source Website', 'Subscription Status', 'Subscription Plan', 'Status', 'Commission', 'Date'];
+    const rows = filtered.map((v) => {
+      const subInfo = resolveVendorSubscription(v);
+      return [
+        `"${String(v.shopName || v.name || '').replace(/"/g, '""')}"`,
+        `"${String(v.ownerName || '').replace(/"/g, '""')}"`,
+        `"${String(v.mobile || '').replace(/"/g, '""')}"`,
+        `"${String(v.category || '').replace(/"/g, '""')}"`,
+        `"${String(v.city || v.address || '').replace(/"/g, '""')}"`,
+        `"${String(v.referredByCode || v.referredByWorkerId || '').replace(/"/g, '""')}"`,
+        `"${String(v.sourceWebsite || 'Direct').replace(/"/g, '""')}"`,
+        `"${subInfo.label}"`,
+        `"${String(subInfo.planName).replace(/"/g, '""')}"`,
+        `"${String(v.status || 'Pending').replace(/"/g, '""')}"`,
+        Number(v.commission || 0),
+        v.createdAt ? new Date(getTimestampMs(v.createdAt)).toLocaleDateString('en-IN') : '',
+      ];
+    });
     const csv = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
@@ -199,24 +213,65 @@ export default function MyVendorsPage() {
       </div>
 
       <Card className="border-none shadow-sm rounded-[40px] overflow-hidden bg-white">
-        <CardHeader className="p-8 border-b border-slate-100 bg-slate-50/50 flex flex-col md:flex-row md:items-center justify-between gap-4">
-          <div className="relative max-w-lg w-full">
-            <Search className="absolute left-5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
-            <Input
-              value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-              placeholder="Search by Shop Name, Owner, Mobile, City, or Website..."
-              className="h-12 pl-12 rounded-2xl border-2 border-slate-200 bg-white font-bold"
-            />
+        <CardHeader className="p-8 border-b border-slate-100 bg-slate-50/50 space-y-4">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+            <div className="relative max-w-lg w-full">
+              <Search className="absolute left-5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+              <Input
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                placeholder="Search by Shop Name, Owner, Mobile, City, or Website..."
+                className="h-12 pl-12 rounded-2xl border-2 border-slate-200 bg-white font-bold"
+              />
+            </div>
+            <Button
+              variant="outline"
+              onClick={handleExportCsv}
+              disabled={filtered.length === 0}
+              className="h-12 px-6 rounded-2xl border-2 font-black uppercase text-[10px] tracking-widest bg-white"
+            >
+              <Download className="mr-2 h-4 w-4" /> Export CSV
+            </Button>
           </div>
-          <Button
-            variant="outline"
-            onClick={handleExportCsv}
-            disabled={filtered.length === 0}
-            className="h-12 px-6 rounded-2xl border-2 font-black uppercase text-[10px] tracking-widest bg-white"
-          >
-            <Download className="mr-2 h-4 w-4" /> Export CSV
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant={subscriptionFilter === 'all' ? 'default' : 'outline'}
+              onClick={() => setSubscriptionFilter('all')}
+              className="rounded-xl text-[10px] font-black uppercase h-8"
+            >
+              All ({vendors.length})
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant={subscriptionFilter === 'subscribed' ? 'default' : 'outline'}
+              onClick={() => setSubscriptionFilter('subscribed')}
+              className={cn(
+                'rounded-xl text-[10px] font-black uppercase h-8',
+                subscriptionFilter === 'subscribed'
+                  ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                  : 'border-emerald-200 text-emerald-700 bg-emerald-50/60'
+              )}
+            >
+              With Subscription ({summary.subscribedCount})
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant={subscriptionFilter === 'without_subscription' ? 'default' : 'outline'}
+              onClick={() => setSubscriptionFilter('without_subscription')}
+              className={cn(
+                'rounded-xl text-[10px] font-black uppercase h-8',
+                subscriptionFilter === 'without_subscription'
+                  ? 'bg-orange-600 hover:bg-orange-700 text-white'
+                  : 'border-orange-200 text-orange-700 bg-orange-50/60'
+              )}
+            >
+              Without Subscription ({summary.withoutSubCount})
+            </Button>
+          </div>
         </CardHeader>
         <CardContent className="p-0">
           <div className="overflow-x-auto">
@@ -252,6 +307,7 @@ export default function MyVendorsPage() {
                     const verified = isVerifiedStatus(v.status);
                     const shop = v.shopName || v.name || 'Vendor';
                     const loc = v.fullFormattedAddress || [v.city, v.state].filter(Boolean).join(', ') || 'Not Provided';
+                    const subInfo = resolveVendorSubscription(v);
                     return (
                       <TableRow key={v.id} className="hover:bg-slate-50/60 transition-colors border-slate-100">
                         <TableCell className="px-8 py-5">
@@ -260,7 +316,19 @@ export default function MyVendorsPage() {
                               <Store className="h-6 w-6" />
                             </div>
                             <div>
-                              <p className="text-sm font-black text-slate-900 uppercase">{shop}</p>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <p className="text-sm font-black text-slate-900 uppercase">{shop}</p>
+                                <Badge
+                                  className={cn(
+                                    'border-none text-[9px] font-black uppercase',
+                                    subInfo.hasSubscription
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : 'bg-orange-100 text-orange-800'
+                                  )}
+                                >
+                                  {subInfo.label}
+                                </Badge>
+                              </div>
                               {v.ownerName && v.ownerName !== shop && (
                                 <p className="text-xs font-bold text-slate-700">Owner: {v.ownerName}</p>
                               )}
@@ -274,7 +342,7 @@ export default function MyVendorsPage() {
                           <p className="text-xs font-bold text-slate-700 flex items-center gap-1.5 max-w-[220px] truncate">
                             <MapPin className="h-3.5 w-3.5 text-indigo-500 shrink-0" /> {loc}
                           </p>
-                          <div className="flex items-center gap-1.5 mt-1">
+                          <div className="flex flex-wrap items-center gap-1.5 mt-1">
                             {v.syncedFromExternal ? (
                               <Badge className="bg-blue-100 text-blue-700 border-none text-[9px] font-black uppercase">
                                 <Globe className="h-2.5 w-2.5 mr-1" /> {v.sourceWebsite || 'External Website'}
@@ -282,6 +350,11 @@ export default function MyVendorsPage() {
                             ) : (
                               <Badge className="bg-slate-100 text-slate-600 border-none text-[9px] font-black uppercase">
                                 Direct Portal
+                              </Badge>
+                            )}
+                            {subInfo.hasSubscription && subInfo.planName && (
+                              <Badge className="bg-emerald-50 text-emerald-700 border border-emerald-200 text-[9px] font-black uppercase">
+                                {subInfo.planName}
                               </Badge>
                             )}
                           </div>
@@ -346,6 +419,14 @@ export default function MyVendorsPage() {
                   ['Referral ID Used', selectedVendor.referredByCode || selectedVendor.referredByWorkerId],
                   ['Source Website', selectedVendor.sourceWebsite || 'Direct Portal'],
                   ['External Vendor ID', selectedVendor.externalVendorId],
+                  ['Subscription Status', resolveVendorSubscription(selectedVendor).label],
+                  ['Subscription Plan', resolveVendorSubscription(selectedVendor).planName],
+                  [
+                    'Subscription Amount',
+                    resolveVendorSubscription(selectedVendor).amount > 0
+                      ? `₹ ${resolveVendorSubscription(selectedVendor).amount.toLocaleString('en-IN')}`
+                      : '₹ 0 (Free)',
+                  ],
                   ['City', selectedVendor.city],
                   ['State', selectedVendor.state],
                   ['Pincode', selectedVendor.pincode],

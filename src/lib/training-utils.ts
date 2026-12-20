@@ -52,7 +52,7 @@ export function extractYouTubeId(url?: string): string | null {
   if (!url) return null;
   const trimmed = url.trim();
   const patterns = [
-    /(?:youtube\.com\/watch\?v=|youtu\.be\/|youtube\.com\/embed\/|youtube\.com\/shorts\/)([A-Za-z0-9_-]{11})/,
+    /(?:youtube\.com\/watch\?v=|youtu\.be\/|youtube\.com\/embed\/|youtube\.com\/shorts\/|youtube\.com\/live\/)([A-Za-z0-9_-]{11})/,
   ];
   for (const regex of patterns) {
     const match = trimmed.match(regex);
@@ -69,9 +69,14 @@ export function isDirectVideoUrl(url?: string): boolean {
     lower.includes('.mp4') ||
     lower.includes('.webm') ||
     lower.includes('.ogg') ||
+    lower.includes('.mov') ||
+    lower.includes('.m4v') ||
     lower.includes('firebasestorage.googleapis.com') ||
     lower.includes('storage.googleapis.com') ||
-    lower.startsWith('data:video/')
+    lower.startsWith('data:video/') ||
+    lower.startsWith('blob:') ||
+    lower.startsWith('http://') ||
+    lower.startsWith('https://')
   );
 }
 
@@ -84,6 +89,83 @@ export function getCourseThumbnail(course: Pick<TrainingCourseItem, 'thumbnailUr
     return `https://img.youtube.com/vi/${ytId}/hqdefault.jpg`;
   }
   return null;
+}
+
+/**
+ * Extracts a JPEG frame File from a local video File so uploaded videos always get a real thumbnail.
+ */
+export async function captureVideoThumbnailFile(file: File): Promise<File | null> {
+  if (typeof document === 'undefined' || typeof URL === 'undefined') return null;
+  if (!file.type.startsWith('video/')) return null;
+
+  return new Promise((resolve) => {
+    const objectUrl = URL.createObjectURL(file);
+    const video = document.createElement('video');
+    video.preload = 'metadata';
+    video.muted = true;
+    video.playsInline = true;
+    video.src = objectUrl;
+
+    let settled = false;
+    const cleanup = (result: File | null) => {
+      if (settled) return;
+      settled = true;
+      URL.revokeObjectURL(objectUrl);
+      video.removeAttribute('src');
+      resolve(result);
+    };
+
+    const timer = window.setTimeout(() => cleanup(null), 6000);
+
+    video.onloadeddata = () => {
+      const duration = Number.isFinite(video.duration) ? video.duration : 0;
+      const targetTime = duration > 1 ? Math.min(1.0, duration * 0.2) : 0.1;
+      try {
+        video.currentTime = targetTime;
+      } catch {
+        // Fallback to current frame if seek fails
+        video.onseeked?.(new Event('seeked'));
+      }
+    };
+
+    video.onseeked = () => {
+      window.clearTimeout(timer);
+      try {
+        const w = video.videoWidth || 640;
+        const h = video.videoHeight || 360;
+        const maxW = 720;
+        const scale = w > maxW ? maxW / w : 1;
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(160, Math.round(w * scale));
+        canvas.height = Math.max(90, Math.round(h * scale));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          cleanup(null);
+          return;
+        }
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        canvas.toBlob(
+          (blob) => {
+            if (!blob) {
+              cleanup(null);
+              return;
+            }
+            const baseName = file.name.replace(/\.[^.]+$/, '') || 'video';
+            cleanup(new File([blob], `${baseName}_thumb.jpg`, { type: 'image/jpeg' }));
+          },
+          'image/jpeg',
+          0.82
+        );
+      } catch {
+        cleanup(null);
+      }
+    };
+
+    video.onerror = () => {
+      window.clearTimeout(timer);
+      cleanup(null);
+    };
+  });
 }
 
 export function formatSeconds(totalSeconds?: number): string {

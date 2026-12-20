@@ -34,7 +34,9 @@ import {
 import { useToast } from '@/hooks/use-toast';
 import { cn } from '@/lib/utils';
 import { uploadMediaFile } from '@/lib/upload-media';
+import { TrainingVideoThumbnail } from '@/components/TrainingVideoThumbnail';
 import {
+  captureVideoThumbnailFile,
   extractYouTubeId,
   formatRoleBadges,
   getCourseThumbnail,
@@ -160,6 +162,22 @@ export default function AdminTrainingManagementPage() {
       return;
     }
 
+    // Auto-extract a frame thumbnail from the uploaded video if no custom thumbnail is set yet
+    const autoCapturePromise = !formData.thumbnailUrl.trim()
+      ? captureVideoThumbnailFile(file)
+          .then(async (thumbFile) => {
+            if (!thumbFile) return '';
+            const thumbUrl = await uploadMediaFile(
+              storage,
+              `training-thumbnails/${Date.now()}_${thumbFile.name}`,
+              thumbFile,
+              { maxDimension: 900, quality: 0.8 }
+            );
+            return thumbUrl;
+          })
+          .catch(() => '')
+      : Promise.resolve('');
+
     const storageRef = ref(storage, `training-videos/${Date.now()}_${file.name}`);
     const uploadTask = uploadBytesResumable(storageRef, file);
 
@@ -181,11 +199,19 @@ export default function AdminTrainingManagementPage() {
       },
       async () => {
         const downloadUrl = await getDownloadURL(uploadTask.snapshot.ref);
-        setFormData((prev) => ({ ...prev, videoUrl: downloadUrl, type: 'Video' }));
+        const autoThumb = await autoCapturePromise;
+        setFormData((prev) => ({
+          ...prev,
+          videoUrl: downloadUrl,
+          type: 'Video',
+          thumbnailUrl: prev.thumbnailUrl.trim() || autoThumb || prev.thumbnailUrl,
+        }));
         setUploadProgress(null);
         toast({
-          title: 'Video Uploaded to Google Cloud ✓',
-          description: 'Direct MP4 video link saved and ready to publish.',
+          title: 'Video & Thumbnail Ready ✓',
+          description: autoThumb
+            ? 'Direct MP4 video और उसका Auto-Thumbnail दोनों सेव हो गए हैं।'
+            : 'Direct MP4 video link saved and ready to publish.',
         });
       }
     );
@@ -556,6 +582,17 @@ export default function AdminTrainingManagementPage() {
                       onChange={handleThumbUpload}
                     />
                   </div>
+                  {(formData.videoUrl.trim() || formData.thumbnailUrl.trim()) && (
+                    <div className="relative aspect-video rounded-2xl overflow-hidden border-2 border-sky-200 bg-slate-900">
+                      <TrainingVideoThumbnail
+                        title={formData.title.trim() || 'Training Video Preview'}
+                        videoUrl={formData.videoUrl}
+                        thumbnailUrl={formData.thumbnailUrl}
+                        category={formData.category}
+                        showPlayHint={false}
+                      />
+                    </div>
+                  )}
                 </div>
 
                 <div className="space-y-1.5">
@@ -655,7 +692,6 @@ export default function AdminTrainingManagementPage() {
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
                 {sortedCourses.map((course) => {
-                  const thumb = getCourseThumbnail(course);
                   const isDisabled = course.isActive === false;
                   return (
                     <div
@@ -668,16 +704,16 @@ export default function AdminTrainingManagementPage() {
                       )}
                     >
                       <div>
-                        <div className="relative aspect-video bg-sky-100 overflow-hidden">
-                          {thumb ? (
-                            // eslint-disable-next-line @next/next/no-img-element
-                            <img src={thumb} alt={course.title} className="w-full h-full object-cover" />
-                          ) : (
-                            <div className="w-full h-full bg-gradient-to-br from-sky-200 via-indigo-100 to-emerald-100 flex items-center justify-center">
-                              <MonitorPlay className="h-12 w-12 text-sky-600" />
-                            </div>
-                          )}
-                          <div className="absolute top-2.5 left-2.5 flex gap-1.5 flex-wrap">
+                        <div className="relative aspect-video bg-slate-900 overflow-hidden">
+                          <TrainingVideoThumbnail
+                            title={course.title}
+                            videoUrl={course.videoUrl}
+                            thumbnailUrl={course.thumbnailUrl}
+                            durationLabel={course.durationLabel}
+                            size="md"
+                            onClick={() => setPreviewCourse(course)}
+                          />
+                          <div className="absolute top-2.5 left-2.5 z-[4] flex gap-1.5 flex-wrap pointer-events-none">
                             <Badge
                               className={cn(
                                 'border-2 border-white font-black uppercase text-[9px] shadow-sm',
@@ -914,16 +950,24 @@ export default function AdminTrainingManagementPage() {
               </button>
             </div>
             <div className="p-6 space-y-4">
-              <div className="aspect-video rounded-2xl overflow-hidden bg-sky-100 border-2 border-sky-200">
+              <div className="aspect-video rounded-2xl overflow-hidden bg-slate-950 border-2 border-sky-200">
                 {extractYouTubeId(previewCourse.videoUrl) ? (
                   <iframe
-                    src={`https://www.youtube.com/embed/${extractYouTubeId(previewCourse.videoUrl)}?rel=0`}
+                    src={`https://www.youtube.com/embed/${extractYouTubeId(previewCourse.videoUrl)}?autoplay=1&rel=0`}
                     title={previewCourse.title}
                     className="w-full h-full border-0"
+                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
                     allowFullScreen
                   />
                 ) : (
-                  <video src={previewCourse.videoUrl} controls className="w-full h-full object-contain bg-slate-950" />
+                  <video
+                    src={previewCourse.videoUrl}
+                    poster={getCourseThumbnail(previewCourse) || undefined}
+                    controls
+                    autoPlay
+                    playsInline
+                    className="w-full h-full object-contain bg-slate-950"
+                  />
                 )}
               </div>
               <p className="text-sm font-bold text-slate-700">{previewCourse.description}</p>

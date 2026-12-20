@@ -58,6 +58,7 @@ import { useToast } from '@/hooks/use-toast';
 import Link from 'next/link';
 import { Label } from '@/components/ui/label';
 import { reserveUniqueReferId, syncWorkerDocument } from '@/lib/id-generator';
+import { resolveVendorSubscription } from '@/lib/vendor-subscription';
 import {
   DEFAULT_REFERRAL_CONFIG,
   type ReferralCommissionConfig,
@@ -1542,6 +1543,7 @@ export default function CandidateDashboard() {
                 const verified = isVendorVerified(v.status);
                 const shop = v.shopName || v.name || 'Vendor';
                 const owner = v.ownerName && v.ownerName !== shop ? v.ownerName : '';
+                const subInfo = resolveVendorSubscription(v);
                 const address =
                   v.fullFormattedAddress ||
                   [v.address, v.city, v.state, v.pincode].filter(Boolean).join(', ') ||
@@ -1564,6 +1566,16 @@ export default function CandidateDashboard() {
                                 External
                               </Badge>
                             )}
+                            <Badge
+                              className={cn(
+                                'border-none text-[9px] font-black uppercase',
+                                subInfo.hasSubscription
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : 'bg-orange-100 text-orange-800'
+                              )}
+                            >
+                              {subInfo.label}
+                            </Badge>
                           </div>
                           {owner && <p className="text-xs font-bold text-slate-700">Owner: {owner}</p>}
                           <p className="text-[11px] font-bold text-slate-600 flex items-center gap-1 mt-1">
@@ -2140,7 +2152,14 @@ export default function CandidateDashboard() {
                   ['Business Type', selectedVendor.businessType || 'Selling & Service'],
                   ['Source Website', selectedVendor.sourceWebsite || 'Direct Portal'],
                   ['Vendor Refer ID', selectedVendor.vendorReferId || selectedVendor.externalVendorId],
-                  ['Plan / Package', selectedVendor.planName],
+                  ['Subscription Status', resolveVendorSubscription(selectedVendor).label],
+                  ['Subscription Plan', resolveVendorSubscription(selectedVendor).planName],
+                  [
+                    'Subscription Amount',
+                    resolveVendorSubscription(selectedVendor).amount > 0
+                      ? `₹ ${resolveVendorSubscription(selectedVendor).amount.toLocaleString('en-IN')}`
+                      : '₹ 0 (Free)',
+                  ],
                   ['GST Number', selectedVendor.gstNumber],
                   ['PAN Number', selectedVendor.panNumber],
                   ['City', selectedVendor.city],

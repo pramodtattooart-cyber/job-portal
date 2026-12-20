@@ -88,6 +88,9 @@ export default function ExternalWebsiteBridgeHub() {
   const [testCity, setTestCity] = useState('');
   const [testAddress, setTestAddress] = useState('');
   const [testWebsite, setTestWebsite] = useState('');
+  const [testHasSubscription, setTestHasSubscription] = useState(true);
+  const [testSubscriptionPlan, setTestSubscriptionPlan] = useState('Gold Plan');
+  const [testSubscriptionAmount, setTestSubscriptionAmount] = useState('499');
   const [testing, setTesting] = useState(false);
   const [verifyingCode, setVerifyingCode] = useState(false);
   const [verifyResult, setVerifyResult] = useState<{ ok: boolean; message: string } | null>(null);
@@ -314,6 +317,10 @@ export default function ExternalWebsiteBridgeHub() {
             business_name: testShopName.trim() || testVendorName.trim(),
             phone: testMobile.trim() || '9876543210',
             status: testTrackStatus,
+            hasSubscription: testHasSubscription,
+            subscriptionStatus: testHasSubscription ? 'subscribed' : 'without_subscription',
+            subscriptionPlan: testHasSubscription ? (testSubscriptionPlan.trim() || 'Paid Subscription') : 'Free / No Subscription',
+            subscriptionAmount: testHasSubscription ? Number(testSubscriptionAmount || 0) : 0,
             timestamp: new Date().toISOString(),
           }),
         });
@@ -322,7 +329,7 @@ export default function ExternalWebsiteBridgeHub() {
           setTestExternalVendorId(cleanVendorId);
           setTestResult({
             ok: true,
-            message: `API 1 LIVE SUCCESS! Vendor ID "${cleanVendorId}" (${testTrackStatus.toUpperCase()}) Agent "${cleanRef}" ke Dashboard counters (Total Joined / Verified) aur Referred Vendors List mein LIVE update ho gaya!`,
+            message: `API 1 LIVE SUCCESS! Vendor ID "${cleanVendorId}" (${testTrackStatus.toUpperCase()} • ${testHasSubscription ? 'With Subscription' : 'Without Subscription'}) Agent "${cleanRef}" ke Dashboard counters aur Referred Vendors List mein LIVE update ho gaya!`,
             payload: json,
           });
           toast({ title: 'API 1 (/api/track-referral) Worked!', description: `Status "${testTrackStatus}" synced for ${cleanRef}.` });
@@ -350,6 +357,10 @@ export default function ExternalWebsiteBridgeHub() {
             website: normalizeWebsiteBase(testWebsite) || normalizedSiteUrl || originUrl,
             externalVendorId: testExternalVendorId.trim().replace(/[^a-zA-Z0-9_-]/g, '') || undefined,
             category: 'External Website Vendor',
+            hasSubscription: testHasSubscription,
+            subscriptionStatus: testHasSubscription ? 'subscribed' : 'without_subscription',
+            subscriptionPlan: testHasSubscription ? (testSubscriptionPlan.trim() || 'Paid Subscription') : 'Free / No Subscription',
+            subscriptionAmount: testHasSubscription ? Number(testSubscriptionAmount || 0) : 0,
             status: 'Verified',
             commission: 250,
           }),
@@ -358,7 +369,7 @@ export default function ExternalWebsiteBridgeHub() {
         if (res.ok && json.success) {
           setTestResult({
             ok: true,
-            message: `API 2 LIVE SUCCESS! Vendor "${json.shopName}" ab Agent "${json.referredBy}" (${json.referralId}) ke Dashboard aur Admin Panel dono mein LIVE dikh raha hai!`,
+            message: `API 2 LIVE SUCCESS! Vendor "${json.shopName}" (${json.hasSubscription ? `With Subscription: ${json.subscriptionPlan}` : 'Without Subscription'}) ab Agent "${json.referredBy}" (${json.referralId}) ke Dashboard aur Admin Panel dono mein LIVE dikh raha hai!`,
             payload: json,
           });
           toast({ title: 'API 2 (/api/referrals/vendor-sync) Worked!', description: `Agent ${json.referredBy} ke dashboard mein sync ho gaya!` });
@@ -407,7 +418,11 @@ async function syncVendorToAgentDashboard(vendorData) {
       state: vendorData.state,
       pincode: vendorData.pincode,
       website: "${normalizedSiteUrl || 'https://your-website.com'}",
-      externalVendorId: vendorData.id,                  // Unique Vendor ID
+      externalVendorId: vendorData.id,                  // Unique Vendor ID (subscription update par same ID bhejein)
+      hasSubscription: Boolean(vendorData.hasSubscription), // true = Subscription liya, false = Bagair Subscription
+      subscriptionStatus: vendorData.hasSubscription ? "subscribed" : "without_subscription",
+      subscriptionPlan: vendorData.planName || (vendorData.hasSubscription ? "Paid Plan" : "Free / No Subscription"),
+      subscriptionAmount: Number(vendorData.subscriptionAmount || 0),
       status: "Verified",                               // "Pending" ya "Verified"
       commission: 250
     })
@@ -415,7 +430,7 @@ async function syncVendorToAgentDashboard(vendorData) {
   return await response.json();
 }`;
 
-  const trackReferralJsSnippet = `// Live Joined / Verified Status & Dashboard Counter Sync API (POST /api/track-referral)
+  const trackReferralJsSnippet = `// Live Joined / Verified Status & Subscription Sync API (POST /api/track-referral)
 // Duplicate counting automatically prevented per vendor_id!
 async function trackDukaangoVendorStatus(vendor) {
   const response = await fetch("${trackReferralEndpointUrl}", {
@@ -431,6 +446,10 @@ async function trackDukaangoVendorStatus(vendor) {
       business_name: vendor.shopName,   // Shop / Business Name
       phone: vendor.mobile,             // Vendor Phone Number
       status: "verified",               // "joined" ya "verified"
+      hasSubscription: Boolean(vendor.hasSubscription),
+      subscriptionStatus: vendor.hasSubscription ? "subscribed" : "without_subscription",
+      subscriptionPlan: vendor.planName || "Free / No Subscription",
+      subscriptionAmount: Number(vendor.subscriptionAmount || 0),
       timestamp: new Date().toISOString()
     })
   });
@@ -452,6 +471,10 @@ $payload = [
   "pincode" => $pincode,
   "website" => "${normalizedSiteUrl || 'https://your-vendor-website.com'}",
   "externalVendorId" => $vendorId,
+  "hasSubscription" => (bool)$hasSubscription, // true = With Subscription, false = Without Subscription
+  "subscriptionStatus" => $hasSubscription ? "subscribed" : "without_subscription",
+  "subscriptionPlan" => $planName ?: "Free / No Subscription",
+  "subscriptionAmount" => (float)$subscriptionAmount,
   "status" => "Verified",
   "commission" => 250
 ];
@@ -482,6 +505,11 @@ curl_close($ch);`;
     "city": "Mumbai",
     "state": "Maharashtra",
     "pincode": "400001",
+    "externalVendorId": "VND_101",
+    "hasSubscription": true,
+    "subscriptionStatus": "subscribed",
+    "subscriptionPlan": "Gold Plan",
+    "subscriptionAmount": 499,
     "website": "${normalizedSiteUrl || 'https://your-vendor-website.com'}",
     "status": "Verified",
     "commission": 250
@@ -1107,6 +1135,62 @@ curl_close($ch);`;
                     </div>
                   </div>
                 )}
+
+                {/* Subscription Status Selector for Live Testing */}
+                <div className="p-4 rounded-2xl bg-slate-50 border-2 border-slate-200 space-y-3">
+                  <Label className="text-xs font-black uppercase text-slate-900 block">
+                    Vendor Subscription Status (क्या वेंडर ने Subscription लिया है?)
+                  </Label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setTestHasSubscription(true)}
+                      className={cn(
+                        'h-11 rounded-xl border-2 font-black text-xs uppercase cursor-pointer transition-all',
+                        testHasSubscription
+                          ? 'bg-emerald-600 text-white border-emerald-800 shadow-sm'
+                          : 'bg-white text-slate-700 border-slate-300'
+                      )}
+                    >
+                      With Subscription
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTestHasSubscription(false)}
+                      className={cn(
+                        'h-11 rounded-xl border-2 font-black text-xs uppercase cursor-pointer transition-all',
+                        !testHasSubscription
+                          ? 'bg-orange-600 text-white border-orange-800 shadow-sm'
+                          : 'bg-white text-slate-700 border-slate-300'
+                      )}
+                    >
+                      Without Subscription
+                    </button>
+                  </div>
+                  {testHasSubscription && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                      <div className="space-y-1">
+                        <Label className="text-[11px] font-black uppercase text-slate-700">Plan Name</Label>
+                        <Input
+                          value={testSubscriptionPlan}
+                          onChange={(e) => setTestSubscriptionPlan(e.target.value)}
+                          placeholder="Gold Plan"
+                          className="h-10 rounded-xl border-2 border-slate-300 bg-white font-bold"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label className="text-[11px] font-black uppercase text-slate-700">Subscription Amount (₹)</Label>
+                        <Input
+                          type="number"
+                          value={testSubscriptionAmount}
+                          onChange={(e) => setTestSubscriptionAmount(e.target.value)}
+                          placeholder="499"
+                          className="h-10 rounded-xl border-2 border-slate-300 bg-white font-bold"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
 
                 <Button
                   type="submit"
